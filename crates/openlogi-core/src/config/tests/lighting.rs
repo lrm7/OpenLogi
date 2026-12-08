@@ -143,11 +143,11 @@ fn an_old_lighting_block_stays_a_static_colour() {
 #[test]
 fn lighting_effect_parameters_outside_range_are_rejected() {
     let error = toml::from_str::<Config>(
-        r#"
+        r"
             schema_version = 12
             [devices.g915.lighting]
             effect_intensity = 101
-        "#,
+        ",
     )
     .expect_err("intensity above 100");
     assert!(error.to_string().contains("intensity"));

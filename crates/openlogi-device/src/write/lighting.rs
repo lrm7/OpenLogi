@@ -229,10 +229,10 @@ fn cluster_effect(
     zone: Option<&openlogi_core::config::LightingZone>,
     kind: LightingEffect,
 ) -> RgbClusterEffect {
-    let color = zone
-        .and_then(|zone| zone.color)
-        .map(|color| lighting.scale_color(color))
-        .unwrap_or_else(|| lighting.scale_color(lighting.color));
+    let color = zone.and_then(|zone| zone.color).map_or_else(
+        || lighting.scale_color(lighting.color),
+        |color| lighting.scale_color(color),
+    );
     RgbClusterEffect {
         kind,
         color,
