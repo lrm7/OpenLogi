@@ -194,11 +194,11 @@ pub use succession::Identity;
 ///      and `ActionRingIcon::{Channel1, Channel2, Channel3}` appended after
 ///      them — a device's move to another Easy-Switch channel, bound to a
 ///      button or an Actions Ring slot.
-///      `Lighting` gains `effect`, `effect_period_ms`, `effect_intensity`,
+/// v47: `Lighting` gains `effect`, `effect_period_ms`, `effect_intensity`,
 ///      `effect_saturation`, `effect_direction`, `effect_form`, `effect_ramp`
-///      and `zones` after `brightness`. Omitted on an older file, they are a
-///      static colour. `LightingEffect` and `LightingZone` are append-only.
-pub const PROTOCOL_VERSION: u32 = 46;
+///      and `zones` after `brightness`. A v46 peer does not have them.
+///      `LightingEffect` and `LightingZone` are append-only.
+pub const PROTOCOL_VERSION: u32 = 47;
 
 /// Environment variable through which the agent hands a supervised helper the
 /// run token it will serve, so the helper knows which agent it belongs to
