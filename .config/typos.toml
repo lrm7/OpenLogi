@@ -10,6 +10,8 @@ extend-exclude = [
   "crates/openlogi-ui/locales/*.toml",
   "!crates/openlogi-ui/locales/en.toml",
   "docs/README.*.md",
+  # Portuguese planning note; the English spellchecker cannot review it.
+  "docs/paridade-solaar-g915.md",
   ".github/scripts/i18n/merge_crowdin_download.py",
 ]
 
