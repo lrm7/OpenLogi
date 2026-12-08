@@ -283,6 +283,60 @@ pub async fn release_rgb_control(
     rgb::release(shared.channel(), shared.device_index(), lease, &scope).await
 }
 
+/// Apply `lighting.enabled = false` on a device this session is not handing
+/// back through [`release_rgb_control`].
+///
+/// A keyboard with `0x8070` gets a volatile black fixed colour: that path has
+/// no software-control lease, and black is how it turns the light off. A
+/// keyboard with `0x8071` and no usable `0x8070` fixed colour is not painted.
+/// Cluster control is cleared when the firmware still holds it, and left
+/// untouched when it does not, so the onboard effect shows instead of a black
+/// frame. Other control and event flags stay as reported. A keyboard with
+/// only per-key lighting is painted black, because that path has nothing to
+/// hand back.
+///
+/// The returned value is not a lease. Callers that still hold one for this
+/// connection release that lease with [`release_rgb_control`] and do not call
+/// this.
+pub async fn apply_lighting_off(
+    shared: &SharedChannel,
+    cancelled: impl Fn() -> bool,
+    available: impl Fn() -> bool,
+) -> Result<(), WriteError> {
+    let scope = WriteScope {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        cancelled,
+        available,
+    };
+    let channel = shared.channel();
+    let index = shared.device_index();
+    match scope.read(set_color_effects(channel, index, 0, 0, 0)).await {
+        Err(WriteError::FeatureUnsupported { feature_hex })
+            if feature_hex == COLOR_LED_EFFECTS_FEATURE =>
+        {
+            debug!("no 0x8070 fixed colour — handing 0x8071 control back instead of painting");
+        }
+        other => return other,
+    }
+    match rgb::release_cluster_control_if_held(channel, index, &scope).await {
+        Ok(()) => return Ok(()),
+        Err(WriteError::FeatureUnsupported { feature_hex }) if feature_hex == rgb::FEATURE => {}
+        Err(error) => return Err(error),
+    }
+    let black = LightingWrite {
+        method: LightingMethod::Auto,
+        color: openlogi_core::color::Rgb::new(0, 0, 0),
+    };
+    match black.per_key_v2(channel, index, None, &scope).await {
+        Err(WriteError::FeatureUnsupported { feature_hex })
+            if feature_hex == PerKeyLightingFeature::ID =>
+        {
+            scope.read(set_color_per_key(channel, index, 0, 0, 0)).await
+        }
+        other => other.map(drop),
+    }
+}
+
 /// What a zone walk does after the caller has looked at the lit zone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZoneWalkStep {

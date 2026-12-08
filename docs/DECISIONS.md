@@ -636,8 +636,19 @@ able to take it until a power cycle.
   after an agent that never released it, which every earlier build was.
 - **The standalone CLI keeps the colour.** Leaving a colour set is the point
   of `openlogi diag lighting`, so only the agent's exit consumes the leases.
-- **Lighting off is not a release.** It writes black under the same control;
-  releasing there would light the onboard effect instead.
+- **Lighting off hands `0x8071` control back.** The switch used to write
+  black under the same software control, which left the keyboard dark and
+  hid its onboard effect, and the reconnect path sent that black again. Off
+  now releases only this route's lease through `release_rgb_control` when
+  the session still holds it on the current connection. Another route's
+  lease stays. A lease whose unit no longer answers is not applied to the
+  device that replaced it. With no usable lease (lighting was already off,
+  or the receiver was replugged), an `0x8071` keyboard is not painted: cluster
+  control is cleared only when the firmware still holds it, and the other
+  control and event flags stay as reported. A device whose colour path is
+  `0x8070`, or per-key lighting with no `0x8071`, still gets a volatile black
+  write, because those paths have no cluster control to hand back. Turning
+  lighting on paints the configured colour again and records a new lease.
 - **The exit waits for writes already running.** It refuses new lighting
   writes first, then gives running ones a bounded wait to record their
   leases, so a first write that claims while the agent quits is still handed

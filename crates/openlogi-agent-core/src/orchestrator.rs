@@ -1995,9 +1995,9 @@ impl Orchestrator {
                 &self.shared.capture_plans,
             );
         }
-        // A disabled entry is re-applied too: it writes black, and a device
-        // whose firmware powers its lighting back on would otherwise ignore the
-        // user's "off" after every reconnect.
+        // Off is re-applied too, but it does not write black. It hands `0x8071`
+        // control back (or leaves a keyboard that already has none on its
+        // onboard effect), including after a receiver replug.
         if let Some(lighting) = device.and_then(|d| d.effective_lighting(&route_key)) {
             crate::hardware::set_lighting_in_background(self.shared.device(&route), lighting);
         }

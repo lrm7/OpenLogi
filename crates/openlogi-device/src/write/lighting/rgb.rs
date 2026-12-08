@@ -1,6 +1,6 @@
 //! Preflight and compensated ownership for `0x8071` software control: solid
 //! Static effects, `0x8081` per-key frames painted under the same claim, and
-//! the hand-back a long-lived host owes on exit.
+//! the hand-back a long-lived host owes on exit and when lighting is turned off.
 
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ use super::{
 };
 use crate::write::unit_id::unit_id;
 
-const FEATURE: u16 = 0x8071;
+pub(super) const FEATURE: u16 = 0x8071;
 // The effect ID is stable; each cluster's index for it is discovered separately.
 const STATIC_RGB: u16 = 1;
 
@@ -300,6 +300,48 @@ pub(super) async fn release(
         .await
         .map_err(classify)?;
     debug!(index, "returned 0x8071 cluster control to the firmware");
+    Ok(())
+}
+
+/// Clear [`SwControlFlags::ALL_CLUSTERS`] when the device currently holds it,
+/// and leave every other control and event flag as reported. Sends nothing
+/// when cluster control is already with the firmware, so an onboard effect
+/// stays where it is. `FeatureUnsupported` when the device has no `0x8071`.
+///
+/// This is the hand-back for a connection this session did not record a lease
+/// on (a replug, or lighting that was already off). A lease this session does
+/// hold is released with [`release`], which restores the flags from before
+/// that claim instead of the flags currently reported.
+pub(super) async fn release_cluster_control_if_held(
+    channel: &Arc<HidppChannel>,
+    index: u8,
+    scope: &WriteScope<impl Fn() -> bool, impl Fn() -> bool>,
+) -> Result<(), WriteError> {
+    let feature = scope
+        .read(async {
+            let mut device = device(channel, index).await?;
+            open_feature::<RgbEffectsFeature>(&mut device).await
+        })
+        .await?;
+    let current = scope
+        .read(async { feature.get_sw_control().await.map_err(classify) })
+        .await?;
+    if !current.control.contains(SwControlFlags::ALL_CLUSTERS) {
+        debug!(index, "0x8071 cluster control is already with the firmware");
+        return Ok(());
+    }
+    scope.check()?;
+    feature
+        .set_sw_control(
+            current.control.difference(SwControlFlags::ALL_CLUSTERS),
+            current.events,
+        )
+        .await
+        .map_err(classify)?;
+    debug!(
+        index,
+        "returned held 0x8071 cluster control to the firmware"
+    );
     Ok(())
 }
 

@@ -1716,6 +1716,29 @@ async fn color_led_effects_shared(
 }
 
 #[tokio::test]
+async fn lighting_off_on_0x8070_still_writes_a_volatile_black_fixed_colour() {
+    const ZONES: ScriptedZones = &[(0x0001, &[0x0001])];
+    let (shared, handle) = color_led_effects_shared(ZONES).await;
+
+    crate::write::apply_lighting_off(&shared, || false, || true)
+        .await
+        .unwrap();
+
+    let writes: Vec<_> = handle
+        .written_reports()
+        .into_iter()
+        .filter(|report| {
+            report.len() == 20 && report[2] == COLOR_LED_EFFECTS_INDEX && report[3] >> 4 == 0x03
+        })
+        .collect();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0][4], 0, "zone 0");
+    assert_eq!(writes[0][5], 0, "that zone's fixed-colour effect");
+    assert_eq!(writes[0][6..9], [0, 0, 0], "off is black on 0x8070");
+    assert_eq!(writes[0][16], 0, "the colour is applied volatilely");
+}
+
+#[tokio::test]
 async fn a_fixed_colour_targets_each_zones_own_fixed_effect() -> Result<(), WriteError> {
     // Zone 0 lists the fixed colour third; zone 1 after an effect id this
     // crate does not model; zone 2 has none, so it is left alone; zone 3 has a

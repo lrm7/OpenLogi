@@ -715,8 +715,10 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lighting {
-    /// Master on/off for the device's lighting. The color and brightness
-    /// persist while disabled, so re-enabling restores the previous look.
+    /// Master on/off for the device's lighting. Off hands HID++ `0x8071`
+    /// software control back to the keyboard so its onboard effect shows,
+    /// instead of painting the keys black. The color and brightness persist
+    /// while disabled, so re-enabling restores the previous look.
     #[serde(default = "default_lighting_enabled")]
     pub enabled: bool,
     /// Static color as 6 hex digits `"RRGGBB"` (no leading `#`). A value
