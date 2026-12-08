@@ -1143,8 +1143,9 @@ fn device_settings_payloads() {
             enabled: true,
             color: "8000ff".parse().expect("valid hex"),
             brightness: 80,
+            ..Lighting::default()
         },
-        "010638303030666650",
+        "01063830303066665000fb881364ff01000000",
     );
 
     assert_wire(

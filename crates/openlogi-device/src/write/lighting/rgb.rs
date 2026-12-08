@@ -7,11 +7,14 @@ use std::sync::Arc;
 use hidpp::channel::{ChannelError, HidppChannel};
 use hidpp::device::Device;
 use hidpp::feature::rgb_effects::{
-    CLUSTER_EFFECT_PARAM_COUNT, EventsNotificationFlags, PowerModeTarget, RgbEffectsFeature,
-    RgbPersistence, SwControlFlags,
+    CLUSTER_EFFECT_PARAM_COUNT, ClusterEffectParams, EFFECT_ID_BREATHING, EFFECT_ID_CYCLE,
+    EFFECT_ID_DISABLED, EFFECT_ID_FIXED, EFFECT_ID_RIPPLE, EFFECT_ID_WAVE, EventsNotificationFlags,
+    LOCATION_LOGO, PowerModeTarget, RgbEffectsFeature, RgbPersistence, SwControlFlags,
+    encode_cluster_effect,
 };
 use hidpp::protocol::v20::Hidpp20Error;
 use openlogi_core::color::Rgb;
+use openlogi_core::config::LightingEffect;
 use tracing::{debug, warn};
 
 use super::{
@@ -20,8 +23,6 @@ use super::{
 use crate::write::unit_id::unit_id;
 
 pub(super) const FEATURE: u16 = 0x8071;
-// The effect ID is stable; each cluster's index for it is discovered separately.
-const STATIC_RGB: u16 = 1;
 
 #[cfg(test)]
 mod tests;
@@ -62,8 +63,26 @@ impl RgbControlLease {
 pub(super) struct RgbEngine {
     feature: Arc<RgbEffectsFeature>,
     unit: Option<[u8; 4]>,
+    clusters: Vec<Cluster>,
     statics: Vec<(u8, u8)>,
     complete: bool,
+}
+
+/// One cluster and the effects `getEffectInfo` listed for it.
+struct Cluster {
+    index: u8,
+    /// `locationEffect` from `getInfo`. `0` is a device that did not name one.
+    location: u16,
+    effects: Vec<ListedEffect>,
+}
+
+/// An effect index discovered on a cluster. The index is per cluster; `id` is
+/// the stable `effectId`.
+struct ListedEffect {
+    index: u8,
+    id: u16,
+    /// Default period from `getEffectInfo`, or `0` when the device has none.
+    period_ms: u16,
 }
 
 /// Open `0x8071`, identify the device, and read every cluster's Static
@@ -96,10 +115,12 @@ pub(super) async fn probe(
     let unit = scope
         .read(unit_id(&mut device, HidppOperation::Lighting))
         .await?;
-    let (statics, complete) = discover(&feature, scope).await?;
+    let clusters = discover(&feature, scope).await?;
+    let (statics, complete) = static_effects(&clusters);
     Ok(Some(RgbEngine {
         feature,
         unit,
+        clusters,
         statics,
         complete,
     }))
@@ -351,22 +372,21 @@ async fn device(channel: &Arc<HidppChannel>, index: u8) -> Result<Device, WriteE
         .map_err(|_| WriteError::DeviceUnreachable { index })
 }
 
-/// Each cluster's Static effect `(cluster, effect index)`, and whether every
-/// cluster has one. A device that reports no clusters is never complete.
+/// Every cluster's location and effect list. Reading stops at the count the
+/// cluster reported; the effect index is whatever `getEffectInfo` echoed.
 async fn discover(
     feature: &RgbEffectsFeature,
     scope: &WriteScope<impl Fn() -> bool, impl Fn() -> bool>,
-) -> Result<(Vec<(u8, u8)>, bool), WriteError> {
+) -> Result<Vec<Cluster>, WriteError> {
     let info = scope
         .read(async { feature.get_device_info().await.map_err(classify) })
         .await?;
-    let mut statics = Vec::with_capacity(usize::from(info.cluster_count));
-    let mut complete = info.cluster_count > 0;
+    let mut clusters = Vec::with_capacity(usize::from(info.cluster_count));
     for cluster in 0..info.cluster_count {
         let info = scope
             .read(async { feature.get_cluster_info(cluster).await.map_err(classify) })
             .await?;
-        let mut found = None;
+        let mut effects = Vec::with_capacity(usize::from(info.effects_number));
         for effect in 0..info.effects_number {
             let info = scope
                 .read(async {
@@ -376,17 +396,152 @@ async fn discover(
                         .map_err(classify)
                 })
                 .await?;
-            if info.effect_id == STATIC_RGB {
-                found = Some(effect);
-                break;
-            }
+            effects.push(ListedEffect {
+                index: effect,
+                id: info.effect_id,
+                period_ms: info.effect_period,
+            });
         }
-        match found {
-            Some(effect) => statics.push((cluster, effect)),
+        clusters.push(Cluster {
+            index: cluster,
+            location: info.location,
+            effects,
+        });
+    }
+    Ok(clusters)
+}
+
+/// Each cluster's Static effect `(cluster, effect index)`, and whether every
+/// cluster has one. A device that reports no clusters is never complete.
+fn static_effects(clusters: &[Cluster]) -> (Vec<(u8, u8)>, bool) {
+    let mut statics = Vec::with_capacity(clusters.len());
+    let mut complete = !clusters.is_empty();
+    for cluster in clusters {
+        match cluster
+            .effects
+            .iter()
+            .find(|effect| effect.id == EFFECT_ID_FIXED)
+        {
+            Some(effect) => statics.push((cluster.index, effect.index)),
             None => complete = false,
         }
     }
-    Ok((statics, complete))
+    (statics, complete)
+}
+
+impl RgbEngine {
+    /// Play `animation` on the clusters that list it. `Ok(None)` when no
+    /// cluster lists the effect it was asked for, so the caller can fall back
+    /// to a solid colour without having claimed software control.
+    ///
+    /// A logo cluster (`locationEffect` 2) uses `animation.logo` when that is
+    /// set, and the primary effect otherwise. A cluster that does not list
+    /// the requested id gets a fixed colour when it has one, so software
+    /// control does not leave that zone on whatever the firmware last drew.
+    pub(super) async fn apply_animation(
+        &self,
+        index: u8,
+        animation: &super::RgbAnimation,
+        scope: &WriteScope<impl Fn() -> bool, impl Fn() -> bool>,
+    ) -> Result<Option<RgbControlLease>, WriteError> {
+        let Some(writes) = self.plan(animation) else {
+            return Ok(None);
+        };
+        self.under_control(index, scope, async |_| {
+            for (cluster, effect, params) in writes {
+                scope.check()?;
+                self.feature
+                    .set_rgb_cluster_effect(
+                        cluster,
+                        effect,
+                        params,
+                        RgbPersistence::VOLATILE,
+                        PowerModeTarget::FullPower,
+                    )
+                    .await
+                    .map_err(classify)?;
+                tokio::time::sleep(FRAME_GAP).await;
+            }
+            scope.check()
+        })
+        .await
+        .map(Some)
+    }
+
+    fn plan(&self, animation: &super::RgbAnimation) -> Option<Vec<(u8, u8, [u8; 10])>> {
+        let mut writes = Vec::new();
+        let mut played = false;
+        for cluster in &self.clusters {
+            let requested = if cluster.location == LOCATION_LOGO {
+                animation.logo.unwrap_or(animation.primary)
+            } else {
+                animation.primary
+            };
+            if let Some(id) = effect_id(requested.kind)
+                && let Some(found) = cluster.effects.iter().find(|effect| effect.id == id)
+            {
+                let period_ms = if requested.period_ms == 0 && found.period_ms != 0 {
+                    found.period_ms
+                } else {
+                    requested.period_ms
+                };
+                let Some(params) = encode_cluster_effect(id, &effect_params(requested, period_ms))
+                else {
+                    continue;
+                };
+                writes.push((cluster.index, found.index, params));
+                played = true;
+                continue;
+            }
+            let Some(found) = cluster
+                .effects
+                .iter()
+                .find(|effect| effect.id == EFFECT_ID_FIXED)
+            else {
+                continue;
+            };
+            let params = encode_cluster_effect(
+                EFFECT_ID_FIXED,
+                &effect_params(
+                    super::RgbClusterEffect {
+                        kind: LightingEffect::Static,
+                        ramp: 0,
+                        ..requested
+                    },
+                    0,
+                ),
+            );
+            if let Some(params) = params {
+                writes.push((cluster.index, found.index, params));
+            }
+        }
+        played.then_some(writes)
+    }
+}
+
+fn effect_id(kind: LightingEffect) -> Option<u16> {
+    Some(match kind {
+        LightingEffect::Disabled => EFFECT_ID_DISABLED,
+        LightingEffect::Static => EFFECT_ID_FIXED,
+        LightingEffect::Breathe => EFFECT_ID_BREATHING,
+        LightingEffect::Cycle => EFFECT_ID_CYCLE,
+        LightingEffect::Wave => EFFECT_ID_WAVE,
+        LightingEffect::Ripple => EFFECT_ID_RIPPLE,
+        LightingEffect::Onboard => return None,
+    })
+}
+
+fn effect_params(effect: super::RgbClusterEffect, period_ms: u16) -> ClusterEffectParams {
+    let (red, green, blue) = effect.color.components();
+    ClusterEffectParams {
+        color: [red, green, blue],
+        period_ms,
+        intensity: effect.intensity,
+        saturation: effect.saturation,
+        direction: effect.direction,
+        form: effect.form,
+        ramp: effect.ramp,
+    }
 }
 
 fn classify(error: Hidpp20Error) -> WriteError {

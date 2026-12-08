@@ -12,16 +12,21 @@ e da especificação HID++ 2.0 que esse crate já modela. Onde o dump e a
 especificação não fecham o formato de um parâmetro, o plano pede uma leitura,
 não um chute.
 
-O que já está no agente é o interruptor `lighting.enabled = false` e as linhas da tabela marcadas «Tem». O resto deste ficheiro é plano.
+O que já está no agente é o interruptor `lighting.enabled = false`, os efeitos
+voláteis `0x8071` da seção 1 (sem a UI) e as linhas da tabela marcadas «Tem».
+O resto deste ficheiro é plano.
 
-## 1. Efeitos de luz (primeira entrega de implementação, depois deste PR)
+## 1. Efeitos de luz (`0x8071` v4, volátil)
 
-Hoje `crates/openlogi-device/src/write/lighting/rgb.rs` só pinta a cor fixa
+`crates/openlogi-device/src/write/lighting/rgb.rs` pinta a cor fixa
 (`effectID` 0x01, Static) em cada cluster que a oferece, em RAM
 (`RgbPersistence::VOLATILE`), e um quadro `0x8081` da mesma cor por baixo do
-mesmo controle de software. `lighting.enabled = false` já não pinta preto:
-devolve o controle `0x8071` e o teclado volta ao efeito onboard. Ver
-`DeviceOp::lighting` e `apply_lighting_off`.
+mesmo controle de software. Com `effect` diferente de `static`, ou com um
+logo que pede outra coisa, o mesmo writer lê `getEffectInfo` e escreve o
+efeito no índice que o cluster listou. `lighting.enabled = false` e
+`effect = "onboard"` não pintam preto: devolvem o controle `0x8071` e o
+teclado volta ao efeito onboard. Ver `host_lighting`, `DeviceOp::lighting` e
+`apply_lighting_off`. A UI fica de fora desta entrega.
 
 ### O que o aparelho anuncia
 
@@ -73,7 +78,7 @@ mesmo lease (o firmware pinta o efeito dele por cima se o host largar o
 cluster). `-1` no dump significa «sem override»; o editor futuro não escreve
 essas teclas.
 
-### Configuração proposta (`config.toml`)
+### Configuração (`config.toml`)
 
 Campos novos, todos opcionais. Config antiga continua `static` com a cor
 actual. `deny_unknown_fields` rejeita isto em builds velhos — o mesmo custo
@@ -116,8 +121,9 @@ aparece se o cluster 1 existir. «Light the keys» desligado continua a ser
 `enabled = false` (onboard), não preto.
 
 CLI: não entra no `openlogi api lighting` do `#2582`. Esse comando só lê e
-grava `enabled` / cor / brilho. Um `openlogi diag lighting --effect` de
-`0x8071` espera o schema. Até lá, `openlogi diag lighting` segue a cor fixa.
+grava `enabled` / cor / brilho. `openlogi diag lighting --effect` escreve o
+efeito `0x8071` (ou `onboard`, que larga o controle). Sem `--effect`, segue
+a cor fixa.
 
 ### Como convive com os PRs do upstream
 
@@ -138,8 +144,8 @@ usado pelo agente.
 | Interruptor da luz do host / LED Control ao vivo | `0x8071` `manageSwControl` | Tem, neste PR. `lighting_request` em `crates/openlogi-agent-core/src/hardware.rs`; release em `release_rgb_control` / `apply_lighting_off` | feito | baixo: volátil. Não gravar o bit saved |
 | Cor fixa (Static) em todas as zonas que a têm | `0x8071` `setRgbClusterEffect` id `0x01` | Tem. `RgbEngine::apply` em `write/lighting/rgb.rs`, chamado por `LightingWrite::apply_on` | feito | baixo: RAM. Reaplica na reconexão (`reapply_volatile_settings`) |
 | Brilho no host (escala a cor) | nenhum HID++; é o campo `brightness` | Tem. `lighting_rgb` | feito | nenhum |
-| Breathe, Cycle, Wave, Ripple, Disabled por zona | `0x8071` ids `0x0a`, `0x15`, `0x16`, `0x17`, `0x00` | Não tem. O writer só procura id `0x01` | médio | médio se alguém puser `NON_VOLATILE`. O plano deixa RAM |
-| Efeito gravado no teclado (o que volta com LED Control falso) | `0x8071` persistência NV / `get_onboard_effect_info` | Não tem. Largar o controle (este PR) **mostra** o efeito gravado; não o edita | médio para ler, grande para gravar | alto: EEPROM |
+| Breathe, Cycle, Wave, Ripple, Disabled por zona | `0x8071` ids `0x0a`, `0x15`, `0x16`, `0x17`, `0x00` | Tem, volátil. `RgbEngine::apply_animation` escreve o índice que `getEffectInfo` listou. Sem UI | feito | baixo: RAM. Não usar `NON_VOLATILE` |
+| Efeito gravado no teclado (o que volta com LED Control falso) | `0x8071` persistência NV / `get_onboard_effect_info` | Mostra, com `effect = "onboard"` ou `enabled = false`. Não edita o gravado | médio para ler, grande para gravar | alto: EEPROM |
 | Idle effect | `0x8071` efeito em `PowerModeTarget::PowerSave`, mais `getRgbPowerMode` | Não tem. Tipos existem (`RgbPowerMode`, `PowerModeTarget`); o agente não os chama | médio | médio. O idle ao vivo do dump não tem a forma do gravado |
 | Idle timeout / Sleep timeout | `0x8071` `get/set_power_mode_config` | Não tem. `RgbPowerModeConfig` já tem os dois `u16` em segundos | pequeno para a config ao vivo | médio se for par a `set_nv_config` (flash). Gravado e ao vivo já divergem (10 min vs 5 min) |
 | Luz por tecla | `0x8081` | Parcial: cor única em todas as zonas. `PerKeyV2Target::paint` em `write/lighting.rs` | grande (mapa de teclas + UI) | médio: exige o lease `0x8071`, senão o firmware tapa o quadro. Não gravar o quadro |
@@ -164,7 +170,7 @@ Cada um cabe numa revisão. Nenhum grava EEPROM salvo o que diz «gravar».
 
 1. **Feito neste PR.** `lighting.enabled = false` larga o `0x8071` e não pinta preto, na hora e na reconexão. Leases de outros routes ficam.
 2. **Leitura.** `openlogi diag` imprime clusters, `effect_id`, capabilities, sw control, power-mode config e brilho `0x8040`, sem `set*`. Confirma os parâmetros do Wave/Ripple no aparelho real.
-3. **Efeitos voláteis `0x8071`.** Schema da seção 1, UI, escrita RAM, reaplicar na reconexão. `enabled = false` continua a largar o lease. Sem `0x8070`.
+3. **Feito.** Efeitos voláteis `0x8071`: schema da seção 1, CLI, escrita RAM, reaplicar na reconexão. Sem UI. `enabled = false` continua a largar o lease. Sem `0x8070`.
 4. **Repintar depois do idle** no espírito do `#2751`, só com lease activo, a reenviar o efeito do passo 3. Não segurar `POWER_MODES` para isso se der para acordar só com o efeito.
 5. **Brilho `0x8040`** separado do scale do host. Ler o intervalo. Não gravar até haver um botão «guardar».
 6. **Timeouts de idle e sleep** via `set_power_mode_config`, volátil. `persist = true` fica para um PR próprio.

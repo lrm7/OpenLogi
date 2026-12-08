@@ -20,6 +20,8 @@ use hidpp::{
 };
 use tracing::debug;
 
+use openlogi_core::config::{Lighting, LightingEffect};
+
 use crate::SharedChannel;
 use crate::backend::HidBackend;
 use crate::channel::route::DeviceRoute;
@@ -103,6 +105,22 @@ pub async fn set_keyboard_color(
     set_keyboard_color_with(backend, route, LightingMethod::Auto, r, g, b).await
 }
 
+/// Hand `0x8071` software control back so the keyboard's stored effect shows.
+/// A device with no `0x8071` still gets the volatile black write
+/// [`apply_lighting_off`] uses.
+pub async fn hand_back_keyboard_lighting(
+    backend: &dyn HidBackend,
+    route: &DeviceRoute,
+    cancelled: impl Fn() -> bool,
+    available: impl Fn() -> bool,
+) -> Result<(), WriteError> {
+    with_route(backend, route, |channel| async move {
+        let shared = SharedChannel::new(channel, route.clone());
+        apply_lighting_off(&shared, cancelled, available).await
+    })
+    .await
+}
+
 /// [`set_keyboard_color`] with an explicit [`LightingMethod`]. Unsupported
 /// discovery permits fallback; failures after RGB ownership is claimed do not.
 /// Like [`LightingWrite::apply_on`], this future must be driven to completion.
@@ -117,19 +135,148 @@ pub async fn set_keyboard_color_with(
     LightingWrite {
         method,
         color: openlogi_core::color::Rgb::new(r, g, b),
+        animation: None,
     }
     .apply(backend, route, || false, || true)
     .await
     .map(drop)
 }
 
-/// One complete solid-colour transaction, including RGB ownership rollback.
+/// One complete lighting transaction, including RGB ownership rollback.
 #[derive(Clone, Copy)]
 pub struct LightingWrite {
     /// Preferred protocol path.
     pub method: LightingMethod,
-    /// The colour after applying the configured brightness.
+    /// The colour after applying the configured brightness. Used when
+    /// `animation` is `None`, and as the colour of a static fallback.
     pub color: openlogi_core::color::Rgb,
+    /// A host `0x8071` effect. `None` keeps the solid-colour path
+    /// (`0x8070`, then a static `0x8071` effect).
+    pub animation: Option<RgbAnimation>,
+}
+
+/// A primary cluster effect and an optional logo override.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RgbAnimation {
+    /// Effect for every cluster that is not the logo.
+    pub primary: RgbClusterEffect,
+    /// Effect for the logo cluster (`locationEffect` 2). `None` uses `primary`.
+    pub logo: Option<RgbClusterEffect>,
+}
+
+/// One cluster's host effect and the parameters the v4 table can carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RgbClusterEffect {
+    /// Which `effectId` to look up on the cluster.
+    pub kind: LightingEffect,
+    /// Colour. Cycle and wave do not send it.
+    pub color: openlogi_core::color::Rgb,
+    /// Period in milliseconds. `0` uses the cluster's `getEffectInfo` period.
+    pub period_ms: u16,
+    /// Intensity, `0`–`100`. `0` is the firmware default before brightness.
+    pub intensity: u8,
+    /// Saturation, `0`–`255`.
+    pub saturation: u8,
+    /// Wave direction, `0`–`8`.
+    pub direction: u8,
+    /// Breathing waveform, `0`–`6`.
+    pub form: u8,
+    /// Fixed-colour ramp, `0`–`2`.
+    pub ramp: u8,
+}
+
+/// What one lighting config asks the keyboard for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostLighting {
+    /// Brightness-scaled solid colour. The solid path may use `0x8070`.
+    Paint(openlogi_core::color::Rgb),
+    /// A host `0x8071` effect, discovered per cluster.
+    Animate(RgbAnimation),
+    /// Lighting is off, or the effect is the one stored on the keyboard.
+    /// Do not paint. Hand `0x8071` control back.
+    HandBack,
+}
+
+/// `lighting` as the write to start. Off and `onboard` hand control back.
+/// Brightness `0` still paints black. A static colour with no logo override
+/// stays on the solid path. Anything else is an `0x8071` effect.
+#[must_use]
+pub fn host_lighting(lighting: &Lighting) -> HostLighting {
+    let Some(color) = lighting.scaled_color() else {
+        return HostLighting::HandBack;
+    };
+    if lighting.effect == LightingEffect::Onboard {
+        return HostLighting::HandBack;
+    }
+    if lighting.brightness == 0 {
+        return HostLighting::Paint(color);
+    }
+    let primary = cluster_effect(lighting, None, lighting.effect);
+    let logo = logo_effect(lighting);
+    let logo_matches = logo.is_none_or(|effect| {
+        effect.kind == LightingEffect::Static
+            && effect.color == color
+            && effect.ramp == lighting.effect_ramp
+    });
+    if lighting.effect == LightingEffect::Static && logo_matches {
+        return HostLighting::Paint(color);
+    }
+    HostLighting::Animate(RgbAnimation { primary, logo })
+}
+
+fn cluster_effect(
+    lighting: &Lighting,
+    zone: Option<&openlogi_core::config::LightingZone>,
+    kind: LightingEffect,
+) -> RgbClusterEffect {
+    let color = zone
+        .and_then(|zone| zone.color)
+        .map(|color| lighting.scale_color(color))
+        .unwrap_or_else(|| lighting.scale_color(lighting.color));
+    RgbClusterEffect {
+        kind,
+        color,
+        period_ms: zone
+            .and_then(|zone| zone.period_ms)
+            .unwrap_or(lighting.effect_period_ms),
+        intensity: lighting.scale_intensity(
+            zone.and_then(|zone| zone.intensity)
+                .unwrap_or(lighting.effect_intensity),
+        ),
+        saturation: zone
+            .and_then(|zone| zone.saturation)
+            .unwrap_or(lighting.effect_saturation),
+        direction: zone
+            .and_then(|zone| zone.direction)
+            .unwrap_or(lighting.effect_direction),
+        form: zone
+            .and_then(|zone| zone.form)
+            .unwrap_or(lighting.effect_form),
+        ramp: zone
+            .and_then(|zone| zone.ramp)
+            .unwrap_or(lighting.effect_ramp),
+    }
+}
+
+/// Logo overrides. `onboard` on the logo is ignored: onboard is the whole
+/// keyboard, chosen by the primary effect.
+fn logo_effect(lighting: &Lighting) -> Option<RgbClusterEffect> {
+    let zone = lighting.zones.logo.as_ref()?;
+    let kind = match zone.effect {
+        Some(LightingEffect::Onboard) | None => lighting.effect,
+        Some(kind) => kind,
+    };
+    let different = kind != lighting.effect || zone.color.is_some() || zone_params(zone);
+    different.then(|| cluster_effect(lighting, Some(zone), kind))
+}
+
+fn zone_params(zone: &openlogi_core::config::LightingZone) -> bool {
+    zone.period_ms.is_some()
+        || zone.intensity.is_some()
+        || zone.saturation.is_some()
+        || zone.direction.is_some()
+        || zone.form.is_some()
+        || zone.ramp.is_some()
 }
 
 impl LightingWrite {
@@ -178,6 +325,14 @@ impl LightingWrite {
         let channel = shared.channel();
         let index = shared.device_index();
         let (r, g, b) = self.color.components();
+        if let Some(animation) = self.animation
+            && matches!(self.method, LightingMethod::Auto)
+            && let Some(engine) = rgb::probe(channel, index, &scope).await?
+            && let Some(lease) = engine.apply_animation(index, &animation, &scope).await?
+        {
+            debug!(index, "set keyboard lighting effect via 0x8071");
+            return Ok(Some(lease));
+        }
         match self.method {
             LightingMethod::PerKey => {
                 return scope
@@ -326,6 +481,7 @@ pub async fn apply_lighting_off(
     let black = LightingWrite {
         method: LightingMethod::Auto,
         color: openlogi_core::color::Rgb::new(0, 0, 0),
+        animation: None,
     };
     match black.per_key_v2(channel, index, None, &scope).await {
         Err(WriteError::FeatureUnsupported { feature_hex })
@@ -960,6 +1116,7 @@ pub async fn set_keyboard_color_with_on(
     LightingWrite {
         method,
         color: openlogi_core::color::Rgb::new(r, g, b),
+        animation: None,
     }
     .apply_on(shared, || false, || shared.channel().is_connected())
     .await

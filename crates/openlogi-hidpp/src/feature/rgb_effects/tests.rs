@@ -467,3 +467,59 @@ fn cluster_info_refuses_a_short_reply() {
     let reply = cluster_info_reply(1, Message::Short(cluster_info_header(), [1, 0x00, 0x00]));
     assert!(matches!(reply, Err(Hidpp20Error::UnsupportedResponse)));
 }
+
+#[test]
+fn cluster_effect_params_follow_the_v4_effect_table() {
+    use super::types::{
+        ClusterEffectParams, EFFECT_ID_BREATHING, EFFECT_ID_CYCLE, EFFECT_ID_DISABLED,
+        EFFECT_ID_FIXED, EFFECT_ID_RIPPLE, EFFECT_ID_WAVE, encode_cluster_effect,
+    };
+
+    let params = ClusterEffectParams {
+        color: [0x62, 0xa0, 0xea],
+        period_ms: 5000,
+        intensity: 100,
+        saturation: 255,
+        direction: 1,
+        form: 1,
+        ramp: 2,
+    };
+    assert_eq!(
+        encode_cluster_effect(EFFECT_ID_DISABLED, &params),
+        Some([0; 10])
+    );
+    assert_eq!(
+        encode_cluster_effect(EFFECT_ID_FIXED, &params),
+        Some([0x62, 0xa0, 0xea, 2, 0, 0, 0, 0, 0, 0])
+    );
+    assert_eq!(
+        encode_cluster_effect(EFFECT_ID_BREATHING, &params),
+        Some([0x62, 0xa0, 0xea, 0x13, 0x88, 1, 100, 0, 0, 0])
+    );
+    assert_eq!(
+        encode_cluster_effect(EFFECT_ID_CYCLE, &params),
+        Some([0, 255, 0, 0, 0, 0, 0x13, 0x88, 100, 0])
+    );
+    assert_eq!(
+        encode_cluster_effect(EFFECT_ID_WAVE, &params),
+        Some([0, 255, 0, 0, 0, 0, 0x13, 0x88, 100, 1])
+    );
+    assert_eq!(
+        encode_cluster_effect(EFFECT_ID_RIPPLE, &params),
+        Some([0x62, 0xa0, 0xea, 255, 0, 0, 0x13, 0x88, 0, 0])
+    );
+    assert_eq!(encode_cluster_effect(3, &params), None);
+    let over = ClusterEffectParams {
+        intensity: 200,
+        direction: 9,
+        form: 9,
+        ramp: 9,
+        ..params
+    };
+    let breathing = encode_cluster_effect(EFFECT_ID_BREATHING, &over).unwrap();
+    assert_eq!(breathing[5], 6, "waveform stops at exponential");
+    assert_eq!(
+        breathing[6], 0,
+        "intensity above 100 is the firmware default"
+    );
+}

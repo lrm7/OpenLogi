@@ -526,16 +526,34 @@ impl DeviceOp {
                     .await
                 }
                 LightingRequest::Paint(r, g, b) => {
-                    let lease = openlogi_hid::write::LightingWrite {
-                        method: openlogi_hid::LightingMethod::Auto,
-                        color: openlogi_core::color::Rgb::new(r, g, b),
-                    }
-                    .apply_on(&channel, || cancel.is_cancelled(), available)
-                    .await?;
-                    if let Some(lease) = lease {
-                        turn.record(&route, channel.downgrade(), lease);
-                    }
-                    Ok(())
+                    record_lighting(
+                        &route,
+                        &channel,
+                        turn,
+                        openlogi_hid::write::LightingWrite {
+                            method: openlogi_hid::LightingMethod::Auto,
+                            color: openlogi_core::color::Rgb::new(r, g, b),
+                            animation: None,
+                        },
+                        || cancel.is_cancelled(),
+                        available,
+                    )
+                    .await
+                }
+                LightingRequest::Animate(animation) => {
+                    record_lighting(
+                        &route,
+                        &channel,
+                        turn,
+                        openlogi_hid::write::LightingWrite {
+                            method: openlogi_hid::LightingMethod::Auto,
+                            color: animation.primary.color,
+                            animation: Some(animation),
+                        },
+                        || cancel.is_cancelled(),
+                        available,
+                    )
+                    .await
                 }
             }
         })
@@ -1733,18 +1751,26 @@ enum LightingRequest {
     /// Brightness-scaled colour, held under `0x8071` software control when
     /// that is the path the device uses.
     Paint(u8, u8, u8),
-    /// Lighting is off. Do not paint. Hand `0x8071` control back to the
-    /// firmware so the onboard effect shows.
+    /// A host `0x8071` effect. The cluster index comes from the device.
+    Animate(openlogi_hid::write::RgbAnimation),
+    /// Lighting is off, or the effect is the one stored on the keyboard.
+    /// Do not paint. Hand `0x8071` control back to the firmware.
     HandBack,
 }
 
 /// `lighting` as the write the agent should start. Off is not a black colour:
 /// painting black holds `0x8071` software control and hides the keyboard's
-/// own effect.
+/// own effect. `onboard` is the same hand-back.
 fn lighting_request(lighting: &Lighting) -> LightingRequest {
-    match lighting_rgb(lighting) {
-        Some((r, g, b)) => LightingRequest::Paint(r, g, b),
-        None => LightingRequest::HandBack,
+    match openlogi_hid::write::host_lighting(lighting) {
+        openlogi_hid::write::HostLighting::Paint(color) => {
+            let (red, green, blue) = color.components();
+            LightingRequest::Paint(red, green, blue)
+        }
+        openlogi_hid::write::HostLighting::Animate(animation) => {
+            LightingRequest::Animate(animation)
+        }
+        openlogi_hid::write::HostLighting::HandBack => LightingRequest::HandBack,
     }
 }
 
@@ -1754,13 +1780,31 @@ fn lighting_request(lighting: &Lighting) -> LightingRequest {
 /// substituting black.
 #[must_use]
 pub fn lighting_rgb(lighting: &Lighting) -> Option<(u8, u8, u8)> {
-    if !lighting.enabled {
-        return None;
+    lighting
+        .scaled_color()
+        .map(openlogi_core::color::Rgb::components)
+}
+
+/// Paint `write` and keep the lease it leaves held, unless a newer turn has
+/// already replaced this one. A paint that passed `is_current` before the
+/// write still records its lease so the following off can release it.
+async fn record_lighting(
+    route: &DeviceRoute,
+    channel: &SharedChannel,
+    turn: rgb_control::WriteTicket<
+        'static,
+        WeakSharedChannel,
+        openlogi_hid::write::RgbControlLease,
+    >,
+    write: openlogi_hid::write::LightingWrite,
+    cancelled: impl Fn() -> bool,
+    available: impl Fn() -> bool,
+) -> Result<(), WriteError> {
+    let lease = write.apply_on(channel, cancelled, available).await?;
+    if let Some(lease) = lease {
+        turn.record(route, channel.downgrade(), lease);
     }
-    let (r, g, b) = lighting.color.components();
-    let scale =
-        |c: u8| u8::try_from(u16::from(c) * u16::from(lighting.brightness) / 100).unwrap_or(c);
-    Some((scale(r), scale(g), scale(b)))
+    Ok(())
 }
 
 /// Lighting is off on `route`. Release the `0x8071` lease this session holds
@@ -1924,6 +1968,7 @@ mod tests {
             enabled,
             color: openlogi_core::color::Rgb::new(0xff, 0x80, 0x00),
             brightness,
+            ..Lighting::default()
         }
     }
 
@@ -1934,10 +1979,19 @@ mod tests {
             lighting_request(&lighting(false, 100)),
             LightingRequest::HandBack
         );
+        let mut wave = lighting(false, 100);
+        wave.effect = openlogi_core::config::LightingEffect::Wave;
+        assert_eq!(lighting_request(&wave), LightingRequest::HandBack);
         assert_eq!(
             lighting_request(&lighting(true, 0)),
             LightingRequest::Paint(0, 0, 0),
             "brightness zero still paints; it is not the off switch"
+        );
+        let mut bright_off = lighting(true, 0);
+        bright_off.effect = openlogi_core::config::LightingEffect::Wave;
+        assert_eq!(
+            lighting_request(&bright_off),
+            LightingRequest::Paint(0, 0, 0)
         );
     }
 
@@ -1949,6 +2003,41 @@ mod tests {
             LightingRequest::Paint(127, 64, 0)
         );
         assert_eq!(lighting_rgb(&lighting(true, 100)), Some((0xff, 0x80, 0x00)));
+    }
+
+    #[test]
+    fn onboard_hands_the_keyboard_back() {
+        let mut lighting = lighting(true, 100);
+        lighting.effect = openlogi_core::config::LightingEffect::Onboard;
+        assert_eq!(lighting_request(&lighting), LightingRequest::HandBack);
+    }
+
+    #[test]
+    fn wave_scales_intensity_and_keeps_a_static_logo() {
+        use openlogi_core::config::{LightingEffect, LightingZone};
+
+        let mut lighting = lighting(true, 50);
+        lighting.effect = LightingEffect::Wave;
+        lighting.effect_intensity = 0;
+        lighting.zones.logo = Some(LightingZone {
+            effect: Some(LightingEffect::Static),
+            color: Some(openlogi_core::color::Rgb::new(0x1a, 0x5f, 0xb4)),
+            ..LightingZone::default()
+        });
+        let LightingRequest::Animate(animation) = lighting_request(&lighting) else {
+            panic!("wave is a host effect");
+        };
+        assert_eq!(animation.primary.kind, LightingEffect::Wave);
+        // A configured intensity of 0 is full, then brightness halves it.
+        assert_eq!(animation.primary.intensity, 50);
+        assert_eq!(
+            animation.primary.color,
+            openlogi_core::color::Rgb::new(127, 64, 0)
+        );
+        let logo = animation.logo.expect("logo override");
+        assert_eq!(logo.kind, LightingEffect::Static);
+        // 0x1a * 50 / 100 = 13, 0x5f * 50 / 100 = 47, 0xb4 * 50 / 100 = 90.
+        assert_eq!(logo.color, openlogi_core::color::Rgb::new(13, 47, 90));
     }
 
     fn unresolvable_route() -> DeviceRoute {

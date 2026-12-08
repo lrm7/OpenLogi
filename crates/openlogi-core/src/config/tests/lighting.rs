@@ -11,6 +11,7 @@ fn lighting_roundtrips_per_device() {
             enabled: true,
             color: "00aabb".parse().expect("valid hex"),
             brightness: 75,
+            ..Lighting::default()
         },
     );
     let restored = write_and_read(&cfg);
@@ -20,6 +21,7 @@ fn lighting_roundtrips_per_device() {
             enabled: true,
             color: "00aabb".parse().expect("valid hex"),
             brightness: 75,
+            ..Lighting::default()
         })
     );
     assert_eq!(restored.lighting("absent"), None);
@@ -87,6 +89,68 @@ fn standalone_light_camera_automation_roundtrips() {
             .map(|light| light.auto_camera),
         Some(true)
     );
+}
+
+#[test]
+fn a_lighting_effect_and_logo_zone_roundtrip() {
+    let source = r##"
+        schema_version = 12
+        [devices.g915.lighting]
+        enabled = true
+        color = "62A0EA"
+        brightness = 100
+        effect = "wave"
+        effect_period_ms = 5000
+        effect_intensity = 100
+        effect_saturation = 255
+        effect_direction = 1
+        effect_form = 1
+        effect_ramp = 0
+
+        [devices.g915.lighting.zones.logo]
+        effect = "static"
+        color = "#1A5FB4"
+        period_ms = 4000
+    "##;
+    let cfg: Config = toml::from_str(source).expect("effect config");
+    let lighting = cfg.lighting("g915").expect("g915");
+    assert_eq!(lighting.effect, LightingEffect::Wave);
+    assert_eq!(lighting.effect_form, 1);
+    let logo = lighting.zones.logo.expect("logo");
+    assert_eq!(logo.effect, Some(LightingEffect::Static));
+    assert_eq!(logo.color, Some(crate::color::Rgb::new(0x1a, 0x5f, 0xb4)));
+    assert_eq!(logo.period_ms, Some(4000));
+}
+
+#[test]
+fn an_old_lighting_block_stays_a_static_colour() {
+    let cfg: Config = toml::from_str(
+        r#"
+            schema_version = 11
+            [devices.g513.lighting]
+            enabled = true
+            color = "ff0000"
+            brightness = 40
+        "#,
+    )
+    .expect("v11 lighting");
+    let lighting = cfg.lighting("g513").expect("g513");
+    assert_eq!(lighting.effect, LightingEffect::Static);
+    assert_eq!(lighting.effect_period_ms, 5000);
+    assert!(lighting.zones.logo.is_none());
+}
+
+#[test]
+fn lighting_effect_parameters_outside_range_are_rejected() {
+    let error = toml::from_str::<Config>(
+        r#"
+            schema_version = 12
+            [devices.g915.lighting]
+            effect_intensity = 101
+        "#,
+    )
+    .expect_err("intensity above 100");
+    assert!(error.to_string().contains("intensity"));
 }
 
 #[test]
