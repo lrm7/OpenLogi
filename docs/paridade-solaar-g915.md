@@ -12,7 +12,7 @@ e da especificação HID++ 2.0 que esse crate já modela. Onde o dump e a
 especificação não fecham o formato de um parâmetro, o plano pede uma leitura,
 não um chute.
 
-Nada disto, excepto a seção «Estado já implementado», está implementado.
+O que já está no agente é o interruptor `lighting.enabled = false` e as linhas da tabela marcadas «Tem». O resto deste ficheiro é plano.
 
 ## 1. Efeitos de luz (primeira entrega de implementação, depois deste PR)
 
