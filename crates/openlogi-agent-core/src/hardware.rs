@@ -477,15 +477,18 @@ impl DeviceOp {
     /// A write that leaves `0x8071` software control held records its lease,
     /// bound to the connection it went through, which
     /// [`crate::orchestrator::SharedHandles::release_rgb_control`] hands back
-    /// when the agent leaves. Once that release has started, a new write is
-    /// refused as [`WriteError::DeviceNotFound`].
+    /// when the agent leaves. Lighting that is off does not paint: it hands
+    /// that lease back now, or, when this session holds none, leaves an
+    /// `0x8071` keyboard on its onboard effect. Once the exit release has
+    /// started, a new write is refused as [`WriteError::DeviceNotFound`].
     pub fn lighting(
         self,
         lighting: &Lighting,
     ) -> Result<openlogi_hid::lighting::LightingJob, WriteError> {
-        let ticket = rgb_control::SESSION
-            .admit()
+        let turn = rgb_control::SESSION
+            .begin(&self.route)
             .ok_or(WriteError::DeviceNotFound)?;
+        let request = lighting_request(lighting);
         let DeviceAccess {
             channel: capture,
             registry,
@@ -494,11 +497,6 @@ impl DeviceOp {
             ..
         } = self.access;
         let route = self.route.clone();
-        let (r, g, b) = lighting_rgb(lighting);
-        let write = openlogi_hid::write::LightingWrite {
-            method: openlogi_hid::LightingMethod::Auto,
-            color: openlogi_core::color::Rgb::new(r, g, b),
-        };
         openlogi_hid::lighting::LightingJob::spawn(&self.route, move |cancel| async move {
             let _lease = tokio::time::timeout(WRITE_TIMEOUT, receiver_access.acquire_for_io())
                 .await
@@ -509,17 +507,37 @@ impl DeviceOp {
                 return Err(WriteError::DeviceNotFound);
             }
             let channel = authoritative_channel(Some(&capture), &registry, &route)?;
-            let lease = write
-                .apply_on(
-                    &channel,
-                    || cancel.is_cancelled(),
-                    || device_io.allows_io() && registry.is_current(&channel),
-                )
-                .await?;
-            if let Some(lease) = lease {
-                ticket.record(&route, channel.downgrade(), lease);
+            // A newer lighting change for this route owns the device. This
+            // turn does not take or replace its lease.
+            if !turn.is_current() {
+                return Ok(());
             }
-            Ok(())
+            let available = || device_io.allows_io() && registry.is_current(&channel);
+            match request {
+                LightingRequest::HandBack => {
+                    hand_back_lighting(
+                        &route,
+                        &channel,
+                        &registry,
+                        turn,
+                        || cancel.is_cancelled(),
+                        available,
+                    )
+                    .await
+                }
+                LightingRequest::Paint(r, g, b) => {
+                    let lease = openlogi_hid::write::LightingWrite {
+                        method: openlogi_hid::LightingMethod::Auto,
+                        color: openlogi_core::color::Rgb::new(r, g, b),
+                    }
+                    .apply_on(&channel, || cancel.is_cancelled(), available)
+                    .await?;
+                    if let Some(lease) = lease {
+                        turn.record(&route, channel.downgrade(), lease);
+                    }
+                    Ok(())
+                }
+            }
         })
     }
 
@@ -1698,9 +1716,9 @@ async fn write_native_wheel_mode(
 
 /// Apply `lighting` to the keyboard at `op`'s device on a background thread.
 ///
-/// Resolves the configured colour (scaled by brightness, or black when the
-/// lighting is off) and writes every key over HID++ via
-/// [`openlogi_hid::set_keyboard_color_on`]. A registry miss and write
+/// When lighting is on, writes the configured colour scaled by brightness.
+/// When it is off, hands `0x8071` software control back instead of painting
+/// black, so the keyboard's onboard effect returns. A registry miss and write
 /// failures are logged, not surfaced.
 pub fn set_lighting_in_background(op: DeviceOp, lighting: &Lighting) {
     match op.lighting(lighting) {
@@ -1709,17 +1727,76 @@ pub fn set_lighting_in_background(op: DeviceOp, lighting: &Lighting) {
     }
 }
 
-/// Resolve a [`Lighting`] config to an `(r, g, b)` triple: the configured
-/// colour scaled by brightness, or black when lighting is off.
+/// What one lighting change asks the keyboard for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LightingRequest {
+    /// Brightness-scaled colour, held under `0x8071` software control when
+    /// that is the path the device uses.
+    Paint(u8, u8, u8),
+    /// Lighting is off. Do not paint. Hand `0x8071` control back to the
+    /// firmware so the onboard effect shows.
+    HandBack,
+}
+
+/// `lighting` as the write the agent should start. Off is not a black colour:
+/// painting black holds `0x8071` software control and hides the keyboard's
+/// own effect.
+fn lighting_request(lighting: &Lighting) -> LightingRequest {
+    match lighting_rgb(lighting) {
+        Some((r, g, b)) => LightingRequest::Paint(r, g, b),
+        None => LightingRequest::HandBack,
+    }
+}
+
+/// The configured colour scaled by brightness, or `None` when lighting is off.
+///
+/// Off has no colour to write. Callers hand `0x8071` control back instead of
+/// substituting black.
 #[must_use]
-pub fn lighting_rgb(lighting: &Lighting) -> (u8, u8, u8) {
+pub fn lighting_rgb(lighting: &Lighting) -> Option<(u8, u8, u8)> {
     if !lighting.enabled {
-        return (0, 0, 0);
+        return None;
     }
     let (r, g, b) = lighting.color.components();
     let scale =
         |c: u8| u8::try_from(u16::from(c) * u16::from(lighting.brightness) / 100).unwrap_or(c);
-    (scale(r), scale(g), scale(b))
+    Some((scale(r), scale(g), scale(b)))
+}
+
+/// Lighting is off on `route`. Release the `0x8071` lease this session holds
+/// for that connection. A lease for another device now answering there is
+/// dropped without a write. When this session holds no usable lease, ask the
+/// device to return to its onboard effect without painting black.
+async fn hand_back_lighting(
+    route: &DeviceRoute,
+    channel: &SharedChannel,
+    registry: &ChannelRegistry,
+    turn: rgb_control::WriteTicket<
+        'static,
+        WeakSharedChannel,
+        openlogi_hid::write::RgbControlLease,
+    >,
+    cancelled: impl Fn() -> bool,
+    available: impl Fn() -> bool,
+) -> Result<(), WriteError> {
+    if let Some((binding, lease)) = rgb_control::SESSION.take_route(route) {
+        let same_connection = binding.upgrade().is_some_and(|live| {
+            registry.is_current(&live) && live.downgrade() == channel.downgrade()
+        });
+        if same_connection {
+            return match openlogi_hid::write::release_rgb_control(channel, lease, &available).await
+            {
+                // Released, or the lease names a device that no longer answers
+                // here. Do not clear control on, or paint, whoever replaced it.
+                Ok(()) | Err(WriteError::DeviceNotFound) => Ok(()),
+                Err(error) => {
+                    turn.record(route, binding, lease);
+                    Err(error)
+                }
+            };
+        }
+    }
+    openlogi_hid::write::apply_lighting_off(channel, cancelled, available).await
 }
 
 /// Bound any single HID++ call by [`WRITE_TIMEOUT`] so an asleep / unresponsive
@@ -1840,6 +1917,38 @@ mod tests {
         let selected = choose_authoritative(Some("stale"), |_| false, || None);
 
         assert_eq!(selected, None);
+    }
+
+    fn lighting(enabled: bool, brightness: u8) -> Lighting {
+        Lighting {
+            enabled,
+            color: openlogi_core::color::Rgb::new(0xff, 0x80, 0x00),
+            brightness,
+        }
+    }
+
+    #[test]
+    fn lighting_off_is_not_a_black_colour() {
+        assert_eq!(lighting_rgb(&lighting(false, 100)), None);
+        assert_eq!(
+            lighting_request(&lighting(false, 100)),
+            LightingRequest::HandBack
+        );
+        assert_eq!(
+            lighting_request(&lighting(true, 0)),
+            LightingRequest::Paint(0, 0, 0),
+            "brightness zero still paints; it is not the off switch"
+        );
+    }
+
+    #[test]
+    fn lighting_on_scales_the_configured_colour() {
+        // 255 * 50 / 100 = 127, 128 * 50 / 100 = 64.
+        assert_eq!(
+            lighting_request(&lighting(true, 50)),
+            LightingRequest::Paint(127, 64, 0)
+        );
+        assert_eq!(lighting_rgb(&lighting(true, 100)), Some((0xff, 0x80, 0x00)));
     }
 
     fn unresolvable_route() -> DeviceRoute {

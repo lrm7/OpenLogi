@@ -18,8 +18,15 @@ pub(crate) static SESSION: LazyLock<Leases<WeakSharedChannel, RgbControlLease>> 
 /// Leases keyed by route, each bound to the connection `B` it was taken
 /// through, and the gate that lets the exit wait for writes still running.
 pub(crate) struct Leases<B, L> {
-    held: Mutex<HashMap<String, Held<B, L>>>,
+    tables: Mutex<Tables<B, L>>,
     gate: watch::Sender<Gate>,
+}
+
+struct Tables<B, L> {
+    held: HashMap<String, Held<B, L>>,
+    /// The newest lighting turn started for a route. An older turn sees that
+    /// it lost and does not paint over the one the user asked for last.
+    generation: HashMap<String, u64>,
 }
 
 struct Held<B, L> {
@@ -37,20 +44,24 @@ struct Gate {
 impl<B, L> Default for Leases<B, L> {
     fn default() -> Self {
         Self {
-            held: Mutex::new(HashMap::new()),
+            tables: Mutex::new(Tables {
+                held: HashMap::new(),
+                generation: HashMap::new(),
+            }),
             gate: watch::Sender::new(Gate::default()),
         }
     }
 }
 
 impl<B, L> Leases<B, L> {
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Held<B, L>>> {
-        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, Tables<B, L>> {
+        self.tables.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Admit one lighting write, or `None` once the agent is leaving. Hold the
-    /// ticket until the write records its lease or gives up.
-    pub(crate) fn admit(&self) -> Option<WriteTicket<'_, B, L>> {
+    /// Count one lighting write as in flight, or `false` once the agent is
+    /// leaving. The caller holds the matching [`WriteTicket`] until the write
+    /// finishes.
+    fn enter(&self) -> bool {
         let mut admitted = false;
         self.gate.send_if_modified(|gate| {
             admitted = !gate.closed;
@@ -59,7 +70,50 @@ impl<B, L> Leases<B, L> {
             }
             admitted
         });
-        admitted.then(|| WriteTicket { leases: self })
+        admitted
+    }
+
+    /// Admit one lighting write, or `None` once the agent is leaving. Hold the
+    /// ticket until the write records its lease or gives up.
+    ///
+    /// Tests use this to record a lease without starting a lighting turn.
+    /// Production lighting starts with [`Self::begin`].
+    #[cfg(test)]
+    pub(crate) fn admit(&self) -> Option<WriteTicket<'_, B, L>> {
+        self.enter().then(|| WriteTicket {
+            leases: self,
+            route_key: String::new(),
+            generation: 0,
+        })
+    }
+
+    /// Start the lighting the user asked for on `route` just now. A turn
+    /// started earlier for that route is no longer current, so it does not
+    /// paint over this one. Other routes are untouched.
+    pub(crate) fn begin(&self, route: &DeviceRoute) -> Option<WriteTicket<'_, B, L>> {
+        if !self.enter() {
+            return None;
+        }
+        let mut tables = self.lock();
+        let route_key = route.to_string();
+        let generation = tables.generation.entry(route_key.clone()).or_insert(0);
+        *generation = generation.wrapping_add(1);
+        let generation = *generation;
+        drop(tables);
+        Some(WriteTicket {
+            leases: self,
+            route_key,
+            generation,
+        })
+    }
+
+    /// Remove the lease held for `route`, leaving every other route's lease
+    /// where it is. `None` when this session holds nothing there.
+    pub(crate) fn take_route(&self, route: &DeviceRoute) -> Option<(B, L)> {
+        self.lock()
+            .held
+            .remove(&route.to_string())
+            .map(|held| (held.binding, held.lease))
     }
 
     /// Refuse new writes, wait until `deadline` for admitted ones to record
@@ -79,6 +133,7 @@ impl<B, L> Leases<B, L> {
             );
         }
         self.lock()
+            .held
             .drain()
             .map(|(_, held)| (held.route, held.binding, held.lease))
             .collect()
@@ -89,6 +144,8 @@ impl<B, L> Leases<B, L> {
 /// or dropped.
 pub(crate) struct WriteTicket<'a, B, L> {
     leases: &'a Leases<B, L>,
+    route_key: String,
+    generation: u64,
 }
 
 /// A lease that knows whether it continues an earlier claim on the same
@@ -102,6 +159,15 @@ pub(crate) trait Claim {
 impl Claim for RgbControlLease {
     fn continues(&self, earlier: &Self) -> bool {
         RgbControlLease::continues(self, earlier)
+    }
+}
+
+impl<B, L> WriteTicket<'_, B, L> {
+    /// Whether this turn is still the lighting the user asked for on its
+    /// route. A ticket that did not start a turn is never current.
+    pub(crate) fn is_current(&self) -> bool {
+        self.generation != 0
+            && self.leases.lock().generation.get(&self.route_key).copied() == Some(self.generation)
     }
 }
 
@@ -120,13 +186,14 @@ impl<B: PartialEq, L: Claim> WriteTicket<'_, B, L> {
     /// its device gone could erase a claim already taken on its replacement.
     /// The release checks the device instead.
     pub(crate) fn record(self, route: &DeviceRoute, binding: B, lease: L) {
-        let mut held = self.leases.lock();
+        let mut tables = self.leases.lock();
         let key = route.to_string();
-        if held
+        if tables
+            .held
             .get(&key)
             .is_none_or(|held| held.binding != binding || !lease.continues(&held.lease))
         {
-            held.insert(
+            tables.held.insert(
                 key,
                 Held {
                     route: route.clone(),
@@ -245,5 +312,41 @@ mod tests {
         assert!(leases.close(deadline).await.is_empty());
         assert_eq!(Instant::now(), deadline);
         drop(running);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn taking_one_route_does_not_close_the_session() {
+        let leases = Leases::default();
+        record(&leases, 1, 1, Lease(0x82, Some(7)));
+        record(&leases, 2, 2, Lease(0x84, None));
+        assert_eq!(
+            leases.take_route(&route(1)),
+            Some((1, Lease(0x82, Some(7))))
+        );
+        assert_eq!(leases.take_route(&route(1)), None);
+
+        let still_open = leases.admit().unwrap();
+        still_open.record(&route(3), 3, Lease(0x85, Some(1)));
+        let closed = sorted(leases.close(Instant::now()).await);
+        assert_eq!(
+            closed,
+            [
+                (route(2), 2, Lease(0x84, None)),
+                (route(3), 3, Lease(0x85, Some(1))),
+            ]
+        );
+        assert!(leases.begin(&route(1)).is_none(), "close refuses new turns");
+    }
+
+    #[test]
+    fn a_later_turn_on_the_same_route_supersedes_the_earlier_one() {
+        let leases = Leases::<u8, Lease>::default();
+        let first = leases.begin(&route(1)).unwrap();
+        let second = leases.begin(&route(1)).unwrap();
+        let other = leases.begin(&route(2)).unwrap();
+
+        assert!(!first.is_current());
+        assert!(second.is_current());
+        assert!(other.is_current(), "another route keeps its own turn");
     }
 }

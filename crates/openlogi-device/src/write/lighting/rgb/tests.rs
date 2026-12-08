@@ -7,7 +7,7 @@ use crate::channel::scripted::{ScriptedRawHidChannel, feature_error, scripted_ch
 use crate::write::lighting::rgb::RgbControlLease;
 use crate::write::{
     HidppFeatureErrorKind, HidppOperation, LightingMethod, LightingWrite, WriteError,
-    release_rgb_control,
+    apply_lighting_off, release_rgb_control,
 };
 use crate::{DeviceRoute, SharedChannel};
 use hidpp::feature::rgb_effects::{EventsNotificationFlags, SwControlFlags};
@@ -571,6 +571,40 @@ fn response(request: &[u8]) -> Option<Vec<u8>> {
         _ => return None,
     }
     Some(reply)
+}
+
+#[tokio::test]
+async fn lighting_off_on_0x8071_releases_held_control_and_does_not_paint() {
+    let (shared, handle) = device(held(response)).await;
+    apply_lighting_off(&shared, || false, || true)
+        .await
+        .unwrap();
+    let reports = handle.written_reports();
+    assert_eq!(control_writes(&reports), [[1, 0x82, 0x45].as_slice()]);
+    assert!(
+        reports
+            .iter()
+            .all(|report| !is_effect(report) && !is_paint(report)),
+        "off must not paint a black effect or per-key frame"
+    );
+}
+
+#[tokio::test]
+async fn lighting_off_on_0x8071_sends_nothing_when_firmware_already_has_control() {
+    let (shared, handle) = device(response).await;
+    apply_lighting_off(&shared, || false, || true)
+        .await
+        .unwrap();
+    let reports = handle.written_reports();
+    assert!(
+        control_writes(&reports).is_empty(),
+        "cluster control is already with the firmware"
+    );
+    assert!(
+        reports
+            .iter()
+            .all(|report| !is_effect(report) && !is_paint(report))
+    );
 }
 
 #[tokio::test]
