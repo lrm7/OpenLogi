@@ -205,6 +205,45 @@ pub async fn set_keyboard_color(
     set_keyboard_color_with(route, LightingMethod::Auto, r, g, b).await
 }
 
+/// Apply one lighting write, including a host `0x8071` effect.
+pub async fn apply_keyboard_lighting(
+    route: &DeviceRoute,
+    write: device::LightingWrite,
+) -> Result<(), WriteError> {
+    let target = route.clone();
+    let gate = device_io_gate();
+    crate::lighting::LightingJob::spawn(route, move |cancel| async move {
+        write
+            .apply(
+                &*native_backend(),
+                &target,
+                || cancel.is_cancelled(),
+                || gate.allows_io(),
+            )
+            .await
+            .map(drop)
+    })?
+    .finish()
+    .await
+}
+
+/// Hand lighting control back to the keyboard `route` reaches.
+pub async fn hand_back_keyboard_lighting(route: &DeviceRoute) -> Result<(), WriteError> {
+    let target = route.clone();
+    let gate = device_io_gate();
+    crate::lighting::LightingJob::spawn(route, move |cancel| async move {
+        device::hand_back_keyboard_lighting(
+            &*native_backend(),
+            &target,
+            || cancel.is_cancelled(),
+            || gate.allows_io(),
+        )
+        .await
+    })?
+    .finish()
+    .await
+}
+
 /// Set every key to one colour over a chosen lighting feature.
 pub async fn set_keyboard_color_with(
     route: &DeviceRoute,
@@ -219,6 +258,7 @@ pub async fn set_keyboard_color_with(
         device::LightingWrite {
             method,
             color: openlogi_core::color::Rgb::new(r, g, b),
+            animation: None,
         }
         .apply(
             &*native_backend(),

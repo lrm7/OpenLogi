@@ -6,16 +6,18 @@ use openlogi_core::color::Rgb;
 use crate::channel::scripted::{ScriptedRawHidChannel, feature_error, scripted_channel};
 use crate::write::lighting::rgb::RgbControlLease;
 use crate::write::{
-    HidppFeatureErrorKind, HidppOperation, LightingMethod, LightingWrite, WriteError,
-    apply_lighting_off, release_rgb_control,
+    HidppFeatureErrorKind, HidppOperation, LightingMethod, LightingWrite, RgbAnimation,
+    RgbClusterEffect, WriteError, apply_lighting_off, release_rgb_control,
 };
 use crate::{DeviceRoute, SharedChannel};
 use hidpp::feature::rgb_effects::{EventsNotificationFlags, SwControlFlags};
+use openlogi_core::config::LightingEffect;
 
 fn write() -> LightingWrite {
     LightingWrite {
         method: LightingMethod::Auto,
         color: Rgb::new(0x17, 0x82, 0xc4),
+        animation: None,
     }
 }
 
@@ -715,4 +717,171 @@ async fn rgb_unreadable_unit_id_fails_before_claiming() {
         assert!(control_writes(&reports).is_empty(), "nothing was claimed");
         assert!(reports.iter().all(|r| !is_effect(r)));
     }
+}
+
+fn effect_params(kind: LightingEffect, color: Rgb, period_ms: u16) -> RgbClusterEffect {
+    RgbClusterEffect {
+        kind,
+        color,
+        period_ms,
+        intensity: 100,
+        saturation: 255,
+        direction: 1,
+        form: 0,
+        ramp: 0,
+    }
+}
+
+fn animated(primary: RgbClusterEffect, logo: Option<RgbClusterEffect>) -> LightingWrite {
+    LightingWrite {
+        method: LightingMethod::Auto,
+        color: primary.color,
+        animation: Some(RgbAnimation { primary, logo }),
+    }
+}
+
+/// Two clusters shaped like the G915 dump. `wave_at` is the primary index of
+/// effect id 22, so a test can show the index is read, not assumed.
+fn g915_like(wave_at: u8) -> impl Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync {
+    move |request| {
+        if request.len() >= 7 && request[2] == 8 && request[3] >> 4 == 0 {
+            return Some(g915_info(request, wave_at));
+        }
+        response(request)
+    }
+}
+
+fn g915_info(request: &[u8], wave_at: u8) -> Vec<u8> {
+    let mut reply = vec![0; 20];
+    reply[..4].copy_from_slice(&request[..4]);
+    reply[0] = 0x11;
+    reply[4..7].copy_from_slice(&request[4..7]);
+    match (request[4], request[5]) {
+        (0xff, 0xff) => reply[6] = 2,
+        (0, 0xff) => {
+            reply[6..8].copy_from_slice(&1u16.to_be_bytes());
+            reply[8] = 6;
+        }
+        (1, 0xff) => {
+            reply[6..8].copy_from_slice(&2u16.to_be_bytes());
+            reply[8] = 4;
+        }
+        (0, index) => {
+            let mut effects = [
+                (0u16, 0u16),
+                (1, 0),
+                (10, 7691),
+                (21, 992),
+                (22, 30),
+                (23, 50),
+            ];
+            let wave = effects.iter().position(|effect| effect.0 == 22).unwrap();
+            effects.swap(wave, usize::from(wave_at.min(5)));
+            let (id, period) = effects[usize::from(index)];
+            reply[6..8].copy_from_slice(&id.to_be_bytes());
+            reply[10..12].copy_from_slice(&period.to_be_bytes());
+        }
+        (1, index) => {
+            let effects = [(0u16, 0u16), (1, 0), (10, 7691), (21, 992)];
+            let (id, period) = effects[usize::from(index)];
+            reply[6..8].copy_from_slice(&id.to_be_bytes());
+            reply[10..12].copy_from_slice(&period.to_be_bytes());
+        }
+        _ => {}
+    }
+    reply
+}
+
+fn written_effects(reports: &[Vec<u8>]) -> Vec<(u8, u8, Vec<u8>, u8)> {
+    reports
+        .iter()
+        .filter(|report| is_effect(report))
+        .map(|report| (report[4], report[5], report[6..16].to_vec(), report[16]))
+        .collect()
+}
+
+fn assert_discovered_before_claim(reports: &[Vec<u8>]) {
+    let claim = reports
+        .iter()
+        .position(|report| is_control(report, CLAIM))
+        .expect("software control was claimed");
+    assert!(
+        reports[..claim]
+            .iter()
+            .any(|report| report[2] == 8 && report[3] >> 4 == 0),
+        "clusters are read before the claim"
+    );
+    assert!(
+        reports[claim..]
+            .iter()
+            .all(|report| !(report[2] == 8 && report[3] >> 4 == 0))
+    );
+}
+
+#[tokio::test]
+async fn wave_is_written_at_the_index_the_device_lists() {
+    let primary = Rgb::new(0x62, 0xa0, 0xea);
+    let logo = Rgb::new(0x1a, 0x5f, 0xb4);
+    let write = animated(
+        effect_params(LightingEffect::Wave, primary, 5000),
+        Some(effect_params(LightingEffect::Static, logo, 0)),
+    );
+    let (shared, handle) = device(g915_like(4)).await;
+    write.apply_on(&shared, || false, || true).await.unwrap();
+    let reports = handle.written_reports();
+    assert_discovered_before_claim(&reports);
+    assert_eq!(control_writes(&reports), [CLAIM.as_slice()]);
+    assert_eq!(
+        written_effects(&reports),
+        vec![
+            (0, 4, vec![0, 255, 0, 0, 0, 0, 0x13, 0x88, 100, 1], 1),
+            (1, 1, vec![0x1a, 0x5f, 0xb4, 0, 0, 0, 0, 0, 0, 0], 1),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn wave_follows_the_index_when_the_device_lists_it_earlier() {
+    let write = animated(
+        effect_params(LightingEffect::Wave, Rgb::new(0x62, 0xa0, 0xea), 5000),
+        None,
+    );
+    let (shared, handle) = device(g915_like(2)).await;
+    write.apply_on(&shared, || false, || true).await.unwrap();
+    let effects = written_effects(&handle.written_reports());
+    assert_eq!(effects[0].0, 0);
+    assert_eq!(effects[0].1, 2, "the index comes from getEffectInfo");
+    // The logo lists no wave, so it keeps a fixed colour.
+    assert_eq!(effects[1].1, 1);
+    assert_eq!(&effects[1].2[..3], &[0x62, 0xa0, 0xea]);
+}
+
+#[tokio::test]
+async fn a_zero_period_uses_the_period_the_cluster_reported() {
+    let write = animated(
+        effect_params(LightingEffect::Wave, Rgb::new(1, 2, 3), 0),
+        None,
+    );
+    let (shared, handle) = device(g915_like(4)).await;
+    write.apply_on(&shared, || false, || true).await.unwrap();
+    let effects = written_effects(&handle.written_reports());
+    assert_eq!(&effects[0].2[6..8], &[0x00, 0x1e]);
+}
+
+#[tokio::test]
+async fn a_missing_effect_falls_back_to_the_solid_colour() {
+    let write = animated(
+        effect_params(LightingEffect::Ripple, Rgb::new(0x11, 0x22, 0x33), 50),
+        None,
+    );
+    let (shared, handle) = device(response).await;
+    write.apply_on(&shared, || false, || true).await.unwrap();
+    let reports = handle.written_reports();
+    assert_eq!(control_writes(&reports), [CLAIM.as_slice()]);
+    let effects = written_effects(&reports);
+    assert_eq!(effects.len(), 2);
+    assert_eq!((effects[0].0, effects[0].1), (0, 1));
+    assert_eq!((effects[1].0, effects[1].1), (1, 0));
+    assert_eq!(&effects[0].2[..3], &[0x11, 0x22, 0x33]);
+    assert_eq!(effects[0].3, 1);
 }

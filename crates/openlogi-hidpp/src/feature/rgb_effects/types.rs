@@ -349,3 +349,105 @@ impl RgbPowerModeConfig {
         }
     }
 }
+
+/// `locationEffect` for the main key cluster (`getInfo` cluster mode).
+pub const LOCATION_PRIMARY: u16 = 0x0001;
+/// `locationEffect` for the logo cluster.
+pub const LOCATION_LOGO: u16 = 0x0002;
+
+/// `effectId` values from the HID++ 2.0 `rgbEffects` v4 `setRgbClusterEffect`
+/// table. A cluster's *index* for one of these ids comes from `getEffectInfo`,
+/// not from this list.
+pub const EFFECT_ID_DISABLED: u16 = 0;
+/// Fixed colour. Parameter 4 is the ramp: 0 default, 1 ramp, 2 no smoothing.
+pub const EFFECT_ID_FIXED: u16 = 1;
+/// Pulsing / breathing with a waveform and a 16-bit period (`effectId` 10).
+pub const EFFECT_ID_BREATHING: u16 = 10;
+/// Configurable colour cycle (`effectId` 21). Not the `0x8070` cycle id `3`.
+pub const EFFECT_ID_CYCLE: u16 = 21;
+/// Configurable colour wave (`effectId` 22). Not the `0x8070` wave id `4`.
+pub const EFFECT_ID_WAVE: u16 = 22;
+/// Configurable ripple (`effectId` 23). Not the `0x8070` ripple id `11`.
+pub const EFFECT_ID_RIPPLE: u16 = 23;
+
+/// Values a host can place in the ten `setRgbClusterEffect` parameter bytes.
+///
+/// Each effect uses a different slice of these. Unused bytes stay zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClusterEffectParams {
+    /// Red, green, and blue.
+    pub color: [u8; 3],
+    /// Period in milliseconds. `0` is what the caller asked to send.
+    pub period_ms: u16,
+    /// `0` is the firmware default (full). `1`–`100` are explicit.
+    pub intensity: u8,
+    /// Saturation, `0`–`255`.
+    pub saturation: u8,
+    /// Wave direction, `0`–`8` in the v4 table (`0` plays every direction).
+    pub direction: u8,
+    /// Breathing waveform, `0`–`6` (`0` is the firmware default).
+    pub form: u8,
+    /// Fixed-colour ramp, `0`–`2`.
+    pub ramp: u8,
+}
+
+/// The ten parameter bytes for `effect_id`, or `None` when this crate has no
+/// layout for that id.
+///
+/// The layout is the HID++ 2.0 `rgbEffects` v4 `effectId` table: fixed colour
+/// is red/green/blue/ramp, breathing is colour then a big-endian period,
+/// waveform and intensity, and the configurable cycle, wave and ripple put
+/// saturation and the big-endian period in the columns that table gives them.
+/// `0x8070` zone effects use different ids and a different layout.
+#[must_use]
+pub fn encode_cluster_effect(effect_id: u16, params: &ClusterEffectParams) -> Option<[u8; 10]> {
+    let mut bytes = [0; CLUSTER_EFFECT_PARAM_COUNT];
+    let [period_hi, period_lo] = params.period_ms.to_be_bytes();
+    let [red, green, blue] = params.color;
+    let intensity = if params.intensity > 100 {
+        0
+    } else {
+        params.intensity
+    };
+    match effect_id {
+        EFFECT_ID_DISABLED => {}
+        EFFECT_ID_FIXED => {
+            bytes[0] = red;
+            bytes[1] = green;
+            bytes[2] = blue;
+            bytes[3] = params.ramp.min(2);
+        }
+        EFFECT_ID_BREATHING => {
+            bytes[0] = red;
+            bytes[1] = green;
+            bytes[2] = blue;
+            bytes[3] = period_hi;
+            bytes[4] = period_lo;
+            bytes[5] = params.form.min(6);
+            bytes[6] = intensity;
+        }
+        EFFECT_ID_CYCLE => {
+            bytes[1] = params.saturation;
+            bytes[6] = period_hi;
+            bytes[7] = period_lo;
+            bytes[8] = intensity;
+        }
+        EFFECT_ID_WAVE => {
+            bytes[1] = params.saturation;
+            bytes[6] = period_hi;
+            bytes[7] = period_lo;
+            bytes[8] = intensity;
+            bytes[9] = params.direction.min(8);
+        }
+        EFFECT_ID_RIPPLE => {
+            bytes[0] = red;
+            bytes[1] = green;
+            bytes[2] = blue;
+            bytes[3] = params.saturation;
+            bytes[6] = period_hi;
+            bytes[7] = period_lo;
+        }
+        _ => return None,
+    }
+    Some(bytes)
+}

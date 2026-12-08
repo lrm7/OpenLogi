@@ -25,11 +25,13 @@ use openlogi_hidpp_derive::Feature;
 
 pub use event::RgbEffectsEvent;
 pub use types::{
-    ActivityEventType, CLUSTER_EFFECT_PARAM_COUNT, DisplayPersistencyCapabilities,
-    EventsNotificationFlags, LED_BIN_PARAM_COUNT, LedBinIndex, ONBOARD_INFO_PARAM_COUNT,
+    ActivityEventType, CLUSTER_EFFECT_PARAM_COUNT, ClusterEffectParams,
+    DisplayPersistencyCapabilities, EFFECT_ID_BREATHING, EFFECT_ID_CYCLE, EFFECT_ID_DISABLED,
+    EFFECT_ID_FIXED, EFFECT_ID_RIPPLE, EFFECT_ID_WAVE, EventsNotificationFlags,
+    LED_BIN_PARAM_COUNT, LOCATION_LOGO, LOCATION_PRIMARY, LedBinIndex, ONBOARD_INFO_PARAM_COUNT,
     PowerModeTarget, RgbClusterInfo, RgbDeviceInfo, RgbEffectInfo, RgbExtCapabilities,
     RgbNvCapabilities, RgbNvConfig, RgbPersistence, RgbPowerMode, RgbPowerModeConfig, RgbSwControl,
-    SlotInfoType, SwControlFlags,
+    SlotInfoType, SwControlFlags, encode_cluster_effect,
 };
 
 use self::types::{ALL_CLUSTERS, ALL_EFFECTS, GetOrSet, be16};

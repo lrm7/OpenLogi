@@ -706,8 +706,109 @@ fn default_true() -> bool {
     true
 }
 
-/// Per-device RGB lighting: a single static color, brightness, and on/off.
-/// Deliberately basic — per-key effects are a later addition.
+/// A host lighting effect for an HID++ `0x8071` cluster.
+///
+/// `static` is the historical solid colour. `onboard` is not a cluster
+/// effect: the agent hands software control back and the keyboard plays the
+/// effect stored on it. The other names are `effectId`s the device lists
+/// through `getEffectInfo`; a cluster that does not list the id is left on
+/// its fixed colour.
+///
+/// Wire order is the variant order. Append only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LightingEffect {
+    /// Solid colour, the setting a config written before effects still has.
+    #[default]
+    Static,
+    /// Firmware-stored effect. Software control is released.
+    Onboard,
+    /// The cluster's disabled effect (`effectId` 0), while the host keeps
+    /// software control.
+    Disabled,
+    /// Breathing (`effectId` 10).
+    Breathe,
+    /// Colour cycle (`effectId` 21).
+    Cycle,
+    /// Colour wave (`effectId` 22).
+    Wave,
+    /// Ripple (`effectId` 23).
+    Ripple,
+}
+
+impl LightingEffect {
+    /// `name` as written in `config.toml` and on the CLI.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "static" => Some(Self::Static),
+            "onboard" => Some(Self::Onboard),
+            "disabled" => Some(Self::Disabled),
+            "breathe" => Some(Self::Breathe),
+            "cycle" => Some(Self::Cycle),
+            "wave" => Some(Self::Wave),
+            "ripple" => Some(Self::Ripple),
+            _ => None,
+        }
+    }
+
+    /// Whether this effect is played by the host on a cluster, rather than by
+    /// handing the keyboard back to its stored effect.
+    #[must_use]
+    pub const fn is_host_effect(self) -> bool {
+        !matches!(self, Self::Onboard)
+    }
+}
+
+/// Optional logo-zone overrides. An absent field inherits the primary effect.
+///
+/// Crosses the agent↔GUI IPC inside [`Lighting`], so field order is wire
+/// format.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct LightingZone {
+    /// Effect for this zone. Absent follows the primary effect.
+    #[serde(default)]
+    pub effect: Option<LightingEffect>,
+    /// Colour for this zone. Absent uses the primary colour.
+    #[serde(default, deserialize_with = "deserialize_optional_color")]
+    pub color: Option<Rgb>,
+    /// Period in milliseconds. Absent uses the primary period. `0` asks the
+    /// writer to use the period `getEffectInfo` reported for that cluster.
+    #[serde(default)]
+    pub period_ms: Option<u16>,
+    /// Intensity percent, `0`–`100`. `0` is the firmware default (full).
+    #[serde(default, deserialize_with = "deserialize_optional_intensity")]
+    pub intensity: Option<u8>,
+    /// Saturation, `0`–`255`.
+    #[serde(default)]
+    pub saturation: Option<u8>,
+    /// Wave direction, `0`–`8`.
+    #[serde(default, deserialize_with = "deserialize_optional_direction")]
+    pub direction: Option<u8>,
+    /// Breathing waveform, `0`–`6`.
+    #[serde(default, deserialize_with = "deserialize_optional_form")]
+    pub form: Option<u8>,
+    /// Fixed-colour ramp, `0`–`2`.
+    #[serde(default, deserialize_with = "deserialize_optional_ramp")]
+    pub ramp: Option<u8>,
+}
+
+/// Logo override stored beside the primary lighting block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct LightingZones {
+    /// The logo cluster (`locationEffect` 2). Absent follows the primary.
+    #[serde(default)]
+    pub logo: Option<LightingZone>,
+}
+
+/// Per-device RGB lighting.
+///
+/// A static colour is the default. `effect` selects an `0x8071` effect the
+/// device itself lists, or `onboard` to show the effect stored on the
+/// keyboard. Off (`enabled = false`) still hands `0x8071` control back,
+/// whatever `effect` says.
 ///
 /// Crosses the agent↔GUI IPC (`set_lighting`), so field order is wire format —
 /// changes require a `PROTOCOL_VERSION` bump (guarded by
@@ -721,19 +822,54 @@ pub struct Lighting {
     /// while disabled, so re-enabling restores the previous look.
     #[serde(default = "default_lighting_enabled")]
     pub enabled: bool,
-    /// Static color as 6 hex digits `"RRGGBB"` (no leading `#`). A value
-    /// that does not parse is rejected with its TOML location.
+    /// Colour as 6 hex digits `"RRGGBB"` (no leading `#`). A value that does
+    /// not parse is rejected with its TOML location. Effects that have no
+    /// colour (cycle, wave) keep the value and ignore it on the wire to the
+    /// device.
     #[serde(
         default = "default_lighting_color",
         deserialize_with = "deserialize_lighting_color"
     )]
     pub color: Rgb,
-    /// Brightness percent (`0`–`100`).
+    /// Brightness percent (`0`–`100`). Zero still paints black; it is not the
+    /// off switch.
     #[serde(
         default = "default_lighting_brightness",
         deserialize_with = "deserialize_brightness"
     )]
     pub brightness: u8,
+    /// Host effect, or `onboard` for the effect stored on the keyboard.
+    #[serde(default)]
+    pub effect: LightingEffect,
+    /// Effect period in milliseconds. `0` uses the period `getEffectInfo`
+    /// reported for that cluster.
+    #[serde(default = "default_effect_period_ms")]
+    pub effect_period_ms: u16,
+    /// Intensity percent, `0`–`100`. `0` is the firmware default (full)
+    /// before brightness scales it.
+    #[serde(
+        default = "default_effect_intensity",
+        deserialize_with = "deserialize_intensity"
+    )]
+    pub effect_intensity: u8,
+    /// Saturation, `0`–`255`.
+    #[serde(default = "default_effect_saturation")]
+    pub effect_saturation: u8,
+    /// Wave direction, `0`–`8` (`1` is horizontal).
+    #[serde(
+        default = "default_effect_direction",
+        deserialize_with = "deserialize_direction"
+    )]
+    pub effect_direction: u8,
+    /// Breathing waveform, `0`–`6` (`0` is the firmware default).
+    #[serde(default, deserialize_with = "deserialize_form")]
+    pub effect_form: u8,
+    /// Fixed-colour ramp, `0`–`2`.
+    #[serde(default, deserialize_with = "deserialize_ramp")]
+    pub effect_ramp: u8,
+    /// Per-zone overrides. Only the logo is modelled.
+    #[serde(default)]
+    pub zones: LightingZones,
 }
 
 /// Persisted settings for a standalone light such as Logitech Litra.
@@ -835,7 +971,48 @@ impl Default for Lighting {
             enabled: default_lighting_enabled(),
             color: default_lighting_color(),
             brightness: default_lighting_brightness(),
+            effect: LightingEffect::Static,
+            effect_period_ms: default_effect_period_ms(),
+            effect_intensity: default_effect_intensity(),
+            effect_saturation: default_effect_saturation(),
+            effect_direction: default_effect_direction(),
+            effect_form: 0,
+            effect_ramp: 0,
+            zones: LightingZones::default(),
         }
+    }
+}
+
+impl Lighting {
+    /// The configured colour scaled by brightness, or `None` when lighting is
+    /// off. Off has no colour to write.
+    #[must_use]
+    pub fn scaled_color(&self) -> Option<Rgb> {
+        if !self.enabled {
+            return None;
+        }
+        Some(self.scale_color(self.color))
+    }
+
+    /// `color` scaled by this lighting's brightness.
+    #[must_use]
+    pub fn scale_color(&self, color: Rgb) -> Rgb {
+        let scale = |component: u8| {
+            u8::try_from(u16::from(component) * u16::from(self.brightness) / 100)
+                .unwrap_or(component)
+        };
+        let (red, green, blue) = color.components();
+        Rgb::new(scale(red), scale(green), scale(blue))
+    }
+
+    /// `intensity` scaled by brightness. A configured `0` is full (`100`)
+    /// before the scale. The result is at least `1` so a lit effect stays lit.
+    /// Callers do not use this when brightness is `0`: that paints black.
+    #[must_use]
+    pub fn scale_intensity(&self, intensity: u8) -> u8 {
+        let base = if intensity == 0 { 100 } else { intensity };
+        let scaled = u16::from(base) * u16::from(self.brightness) / 100;
+        u8::try_from(scaled).unwrap_or(1).max(1)
     }
 }
 
@@ -849,6 +1026,105 @@ fn default_lighting_color() -> Rgb {
 
 fn default_lighting_brightness() -> u8 {
     100
+}
+
+const fn default_effect_period_ms() -> u16 {
+    5000
+}
+
+const fn default_effect_intensity() -> u8 {
+    100
+}
+
+const fn default_effect_saturation() -> u8 {
+    255
+}
+
+/// Horizontal, the first directed wave in the v4 table.
+const fn default_effect_direction() -> u8 {
+    1
+}
+
+fn deserialize_intensity<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded_u8(deserializer, 100, "intensity")
+}
+
+fn deserialize_direction<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded_u8(deserializer, 8, "direction")
+}
+
+fn deserialize_form<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded_u8(deserializer, 6, "form")
+}
+
+fn deserialize_ramp<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded_u8(deserializer, 2, "ramp")
+}
+
+fn deserialize_optional_color<'de, D>(deserializer: D) -> Result<Option<Rgb>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let color = String::deserialize(deserializer)?;
+    color
+        .strip_prefix('#')
+        .unwrap_or(color.as_str())
+        .parse()
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
+fn deserialize_optional_intensity<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded_u8(deserializer, 100, "intensity").map(Some)
+}
+
+fn deserialize_optional_direction<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded_u8(deserializer, 8, "direction").map(Some)
+}
+
+fn deserialize_optional_form<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded_u8(deserializer, 6, "form").map(Some)
+}
+
+fn deserialize_optional_ramp<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded_u8(deserializer, 2, "ramp").map(Some)
+}
+
+fn bounded_u8<'de, D>(deserializer: D, max: u8, name: &str) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = u8::deserialize(deserializer)?;
+    if value > max {
+        return Err(serde::de::Error::custom(format!(
+            "{name} must be between 0 and {max}"
+        )));
+    }
+    Ok(value)
 }
 
 /// Reject brightness outside the UI and hardware contract.
