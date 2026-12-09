@@ -26,9 +26,9 @@ use openlogi_device::inventory::hid_only::HidOnlyProduct;
 use openlogi_device::inventory::{Enumerator, InventoryError};
 use openlogi_device::pairing::PairingReceiver;
 use openlogi_device::write::{
-    self as device, Dpi, DpiInfo, FeatureEntry, FirmwareEntity, HapticWaveform, LightingMethod,
-    LitraModel, PointerScaling, ReprogControlEntry, ScrollResolution, ScrollWheelMode,
-    SidetoneLevel,
+    self as device, Dpi, DpiInfo, FeatureEntry, FirmwareEntity, HapticWaveform, HardwareBrightness,
+    LightingMethod, LitraModel, PointerScaling, ReprogControlEntry, RgbPowerTimeouts,
+    ScrollResolution, ScrollWheelMode, SidetoneLevel,
 };
 use openlogi_device::{ButtonSpyError, ButtonSpyWatch, LightWatch};
 use openlogi_device::{DeviceIoGate, DeviceIoSignal, DeviceRoute};
@@ -83,6 +83,35 @@ pub async fn set_sidetone(
     level: SidetoneLevel,
 ) -> Result<SidetoneLevel, WriteError> {
     device::set_sidetone(&*native_backend(), route, level).await
+}
+
+/// Read the HID++ `0x8040` brightness of the device `route` reaches.
+pub async fn get_hardware_brightness(
+    route: &DeviceRoute,
+) -> Result<HardwareBrightness, WriteError> {
+    device::get_hardware_brightness(&*native_backend(), route).await
+}
+
+/// Write a HID++ `0x8040` brightness the device's range accepts.
+pub async fn set_hardware_brightness(
+    route: &DeviceRoute,
+    value: u16,
+) -> Result<HardwareBrightness, WriteError> {
+    device::set_hardware_brightness(&*native_backend(), route, value).await
+}
+
+/// Read the live `0x8071` idle and sleep timeouts of `route`.
+pub async fn get_rgb_power_timeouts(route: &DeviceRoute) -> Result<RgbPowerTimeouts, WriteError> {
+    device::get_rgb_power_timeouts(&*native_backend(), route).await
+}
+
+/// Write the live `0x8071` idle and sleep timeouts. `None` keeps the device's value.
+pub async fn set_rgb_power_timeouts(
+    route: &DeviceRoute,
+    idle_s: Option<u16>,
+    sleep_s: Option<u16>,
+) -> Result<RgbPowerTimeouts, WriteError> {
+    device::set_rgb_power_timeouts(&*native_backend(), route, idle_s, sleep_s).await
 }
 
 /// Read the pointer-motion scaling of the device `route` reaches.

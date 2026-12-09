@@ -2001,6 +2001,21 @@ impl Orchestrator {
         if let Some(lighting) = device.and_then(|d| d.effective_lighting(&route_key)) {
             crate::hardware::set_lighting_in_background(self.shared.device(&route), lighting);
         }
+        if let Some(settings) = device {
+            if let Some(brightness) = settings.hardware_brightness {
+                crate::hardware::set_hardware_brightness_in_background(
+                    self.shared.device(&route),
+                    brightness,
+                );
+            }
+            if settings.idle_timeout_s.is_some() || settings.sleep_timeout_s.is_some() {
+                crate::hardware::set_rgb_power_timeouts_in_background(
+                    self.shared.device(&route),
+                    settings.idle_timeout_s,
+                    settings.sleep_timeout_s,
+                );
+            }
+        }
         if let Some(fn_lock) = self.config.fn_lock(key) {
             self.shared.write_fn_lock_in_background(&route, fn_lock);
         }

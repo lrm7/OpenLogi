@@ -7,7 +7,7 @@ use crate::channel::scripted::{ScriptedRawHidChannel, feature_error, scripted_ch
 use crate::write::lighting::rgb::RgbControlLease;
 use crate::write::{
     HidppFeatureErrorKind, HidppOperation, LightingMethod, LightingWrite, RgbAnimation,
-    RgbClusterEffect, WriteError, apply_lighting_off, release_rgb_control,
+    RgbClusterEffect, WriteError, apply_lighting_off, period_for_effect, release_rgb_control,
 };
 use crate::{DeviceRoute, SharedChannel};
 use hidpp::feature::rgb_effects::{EventsNotificationFlags, SwControlFlags};
@@ -41,7 +41,9 @@ async fn device(
 // Nonzero pre-existing control/event flags catch restoring zero, clearing
 // unrelated bits on claim, or mistakenly treating the claim as the snapshot.
 const PREVIOUS: [u8; 3] = [1, 0x82, 0x45];
-const CLAIM: [u8; 3] = [1, 0x83, 0x45];
+/// `ALL_CLUSTERS` plus the two activity-notification bits. Not `POWER_MODES`
+/// (`0x02` in the control byte): the firmware keeps the idle and sleep timers.
+const CLAIM: [u8; 3] = [1, 0x83, 0x47];
 
 fn is_control(request: &[u8], payload: [u8; 3]) -> bool {
     request[2] == 8 && request[3] >> 4 == 5 && request[4..7] == payload
@@ -86,7 +88,31 @@ fn lease(control: u8, device: Option<[u8; 4]>) -> RgbControlLease {
         control: SwControlFlags::from_bits_retain(control),
         events: EventsNotificationFlags::from_bits_retain(PREVIOUS[2]),
         device,
+        feature_index: 8,
     }
+}
+
+#[test]
+fn ripple_outside_2_to_200_ms_asks_the_device_for_its_period() {
+    assert_eq!(period_for_effect(LightingEffect::Ripple, 5000), 0);
+    assert_eq!(period_for_effect(LightingEffect::Ripple, 1), 0);
+    assert_eq!(period_for_effect(LightingEffect::Ripple, 50), 50);
+    assert_eq!(period_for_effect(LightingEffect::Ripple, 0), 0);
+    assert_eq!(period_for_effect(LightingEffect::Wave, 5000), 5000);
+}
+
+#[test]
+fn claim_asks_for_activity_events_and_not_power_modes() {
+    // `PREVIOUS` already holds `POWER_MODES` (`0x02`) and the timeout
+    // notification. The claim adds cluster control and the missing activity
+    // bit, and does not take power modes on its own.
+    assert_eq!(CLAIM[1] & !PREVIOUS[1], SwControlFlags::ALL_CLUSTERS.bits());
+    assert_eq!(
+        CLAIM[1] & SwControlFlags::POWER_MODES.bits(),
+        PREVIOUS[1] & 0x02
+    );
+    assert_eq!(CLAIM[2] & 0x06, 0x06, "both activity notifications");
+    assert_eq!(PREVIOUS[2] | 0x06, CLAIM[2]);
 }
 
 fn is_unit_id_read(request: &[u8]) -> bool {

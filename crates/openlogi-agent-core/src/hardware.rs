@@ -44,6 +44,7 @@ mod context;
 mod disable_keys;
 mod light;
 mod rgb_control;
+mod rgb_wake;
 mod write_order;
 
 pub use context::HardwareContext;
@@ -195,6 +196,7 @@ fn authoritative_channel(
 /// an absent device or failed release is logged, never allowed to hold up
 /// the exit.
 pub(crate) async fn release_session_rgb_control(access: &DeviceAccess) {
+    rgb_wake::disarm_all();
     let settle = tokio::time::Instant::now() + RGB_SETTLE_BUDGET;
     let jobs: Vec<_> = rgb_control::SESSION
         .close(settle)
@@ -485,10 +487,22 @@ impl DeviceOp {
         self,
         lighting: &Lighting,
     ) -> Result<openlogi_hid::lighting::LightingJob, WriteError> {
+        rgb_wake::remember(&self.route, lighting.clone());
+        self.apply_current_lighting()
+    }
+
+    /// Apply the lighting [`rgb_wake::remember`] last stored for this route.
+    /// A wake calls this so it replays that request, including one that hands
+    /// control back, instead of an effect it copied earlier.
+    fn replay_lighting(self) -> Result<openlogi_hid::lighting::LightingJob, WriteError> {
+        self.apply_current_lighting()
+    }
+
+    fn apply_current_lighting(self) -> Result<openlogi_hid::lighting::LightingJob, WriteError> {
         let turn = rgb_control::SESSION
             .begin(&self.route)
             .ok_or(WriteError::DeviceNotFound)?;
-        let request = lighting_request(lighting);
+        let wake_access = self.access.clone();
         let DeviceAccess {
             channel: capture,
             registry,
@@ -512,6 +526,10 @@ impl DeviceOp {
             if !turn.is_current() {
                 return Ok(());
             }
+            let Some(lighting) = rgb_wake::latest(&route) else {
+                return Ok(());
+            };
+            let request = lighting_request(&lighting);
             let available = || device_io.allows_io() && registry.is_current(&channel);
             match request {
                 LightingRequest::HandBack => {
@@ -535,6 +553,7 @@ impl DeviceOp {
                             color: openlogi_core::color::Rgb::new(r, g, b),
                             animation: None,
                         },
+                        wake_access.clone(),
                         || cancel.is_cancelled(),
                         available,
                     )
@@ -550,6 +569,7 @@ impl DeviceOp {
                             color: animation.primary.color,
                             animation: Some(animation),
                         },
+                        wake_access,
                         || cancel.is_cancelled(),
                         available,
                     )
@@ -1745,6 +1765,32 @@ pub fn set_lighting_in_background(op: DeviceOp, lighting: &Lighting) {
     }
 }
 
+/// Write HID++ `0x8040` brightness on a background thread. This is not the
+/// host colour scale. A value outside the device's range is logged and not
+/// written.
+pub fn set_hardware_brightness_in_background(op: DeviceOp, value: u16) {
+    op.detach("hardware brightness", move |shared| async move {
+        openlogi_hid::write::set_hardware_brightness_on(&shared, value)
+            .await
+            .map(|_| ())
+    });
+}
+
+/// Write the live `0x8071` idle and sleep timeouts. `None` keeps the value
+/// the keyboard has. Flags are written back as read, and `set_nv_config` is
+/// not called.
+pub fn set_rgb_power_timeouts_in_background(
+    op: DeviceOp,
+    idle_s: Option<u16>,
+    sleep_s: Option<u16>,
+) {
+    op.detach("rgb power timeouts", move |shared| async move {
+        openlogi_hid::write::set_rgb_power_timeouts_on(&shared, idle_s, sleep_s)
+            .await
+            .map(|_| ())
+    });
+}
+
 /// What one lighting change asks the keyboard for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LightingRequest {
@@ -1797,12 +1843,18 @@ async fn record_lighting(
         openlogi_hid::write::RgbControlLease,
     >,
     write: openlogi_hid::write::LightingWrite,
+    access: DeviceAccess,
     cancelled: impl Fn() -> bool,
     available: impl Fn() -> bool,
 ) -> Result<(), WriteError> {
     let lease = write.apply_on(channel, cancelled, available).await?;
     if let Some(lease) = lease {
+        let feature_index = lease.feature_index();
+        let current = turn.is_current();
         turn.record(route, channel.downgrade(), lease);
+        if current {
+            rgb_wake::arm(route, channel, feature_index, access);
+        }
     }
     Ok(())
 }
@@ -1832,7 +1884,10 @@ async fn hand_back_lighting(
             {
                 // Released, or the lease names a device that no longer answers
                 // here. Do not clear control on, or paint, whoever replaced it.
-                Ok(()) | Err(WriteError::DeviceNotFound) => Ok(()),
+                Ok(()) | Err(WriteError::DeviceNotFound) => {
+                    rgb_wake::disarm(route);
+                    Ok(())
+                }
                 Err(error) => {
                     turn.record(route, binding, lease);
                     Err(error)
@@ -1840,6 +1895,7 @@ async fn hand_back_lighting(
             };
         }
     }
+    rgb_wake::disarm(route);
     openlogi_hid::write::apply_lighting_off(channel, cancelled, available).await
 }
 

@@ -44,6 +44,7 @@ pub struct RgbControlLease {
     control: SwControlFlags,
     events: EventsNotificationFlags,
     device: Option<[u8; 4]>,
+    feature_index: u8,
 }
 
 impl RgbControlLease {
@@ -55,6 +56,12 @@ impl RgbControlLease {
     #[must_use]
     pub fn continues(&self, earlier: &Self) -> bool {
         self.device == earlier.device
+    }
+
+    /// Index of `0x8071` on the device this claim was taken from.
+    #[must_use]
+    pub fn feature_index(self) -> u8 {
+        self.feature_index
     }
 }
 
@@ -231,16 +238,20 @@ impl RgbEngine {
             .await?;
         scope.check()?;
         let fresh = !previous.control.contains(SwControlFlags::ALL_CLUSTERS);
+        // Activity notifications are independent of power-mode control. Asking
+        // for them lets a host repaint when the keyboard wakes. `POWER_MODES`
+        // stays with the firmware, which keeps applying the idle and sleep
+        // timeouts itself.
+        let events = previous.events
+            | EventsNotificationFlags::USER_ACTIVITY
+            | EventsNotificationFlags::NO_USER_ACTIVITY_TIMEOUT;
 
         // Recovery is owed from BEFORE sending the claim: losing its reply does
         // not mean firmware ignored it. The owner retains this future until all
         // submitted native writes and any compensation finish; no async Drop task.
         let result = async {
             feature
-                .set_sw_control(
-                    previous.control | SwControlFlags::ALL_CLUSTERS,
-                    previous.events,
-                )
+                .set_sw_control(previous.control | SwControlFlags::ALL_CLUSTERS, events)
                 .await
                 .map_err(classify)?;
             body(fresh).await?;
@@ -275,6 +286,7 @@ impl RgbEngine {
             control: previous.control,
             events: previous.events,
             device: self.unit,
+            feature_index: self.feature.feature_index(),
         })
     }
 }

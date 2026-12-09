@@ -223,6 +223,11 @@ pub(crate) struct FeatureEndpoint {
 }
 
 impl FeatureEndpoint {
+    /// The feature's index in the device's feature table.
+    pub(crate) fn feature_index(&self) -> u8 {
+        self.feature_index
+    }
+
     /// Binds an endpoint to `feature_index` on `device_index` of `chan`.
     pub(crate) fn new(chan: Arc<HidppChannel>, device_index: u8, feature_index: u8) -> Self {
         Self {

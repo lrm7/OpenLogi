@@ -657,6 +657,20 @@ able to take it until a power cycle.
   release that claim and do not paint. A cluster that does not list the
   effect gets a fixed colour when it has one. Brightness `0` still paints
   black.
+- **A wake replays the effect the host is holding, without taking power
+  modes.** While a lease is held the claim also asks for the two `0x8071`
+  activity notifications. After an idle timeout, the next user-activity
+  event reapplies the lighting last requested, including `enabled = false`
+  and `onboard`, which hand control back. Upstream `#2751` takes
+  `POWER_MODES` as well; this does not, so the firmware keeps the idle and
+  sleep timeouts. Reconnect already reapplies through the same lighting
+  request.
+- **`0x8040` brightness and the `0x8071` timeouts are live values.** They
+  are not the host colour scale, and neither write calls `set_nv_config`.
+  Brightness is accepted only inside the range `get_info` reports. A
+  timeout is `1..=65534` seconds, or `65535` for never. The G915 X
+  capability byte does not include transient brightness, so a write may
+  also change the stored value; the command says so.
 - **The exit waits for writes already running.** It refuses new lighting
   writes first, then gives running ones a bounded wait to record their
   leases, so a first write that claims while the agent quits is still handed

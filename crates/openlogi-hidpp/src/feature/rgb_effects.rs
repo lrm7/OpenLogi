@@ -61,6 +61,12 @@ pub struct RgbEffectsFeature {
 }
 
 impl RgbEffectsFeature {
+    /// This feature's index in the device's feature table.
+    #[must_use]
+    pub fn feature_index(&self) -> u8 {
+        self.endpoint.feature_index()
+    }
+
     /// Retrieves device-level RGB information (`getInfo` device mode).
     pub async fn get_device_info(&self) -> Result<RgbDeviceInfo, Hidpp20Error> {
         let payload = self

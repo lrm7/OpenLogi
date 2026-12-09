@@ -197,6 +197,26 @@ pub enum HostLighting {
     HandBack,
 }
 
+/// Ripple's period, in milliseconds. The 5000 ms default of the other effects
+/// is outside this range.
+pub const RIPPLE_PERIOD_MIN: u16 = 2;
+/// Ripple's period, in milliseconds.
+pub const RIPPLE_PERIOD_MAX: u16 = 200;
+
+/// The period to send for `kind`. Ripple rejects anything outside
+/// [`RIPPLE_PERIOD_MIN`]..=[`RIPPLE_PERIOD_MAX`], including the shared 5000 ms
+/// default, and `0` asks the device for the period `getEffectInfo` reported.
+#[must_use]
+pub fn period_for_effect(kind: openlogi_core::config::LightingEffect, period_ms: u16) -> u16 {
+    if kind == openlogi_core::config::LightingEffect::Ripple
+        && !(RIPPLE_PERIOD_MIN..=RIPPLE_PERIOD_MAX).contains(&period_ms)
+    {
+        0
+    } else {
+        period_ms
+    }
+}
+
 /// `lighting` as the write to start. Off and `onboard` hand control back.
 /// Brightness `0` still paints black. A static colour with no logo override
 /// stays on the solid path. Anything else is an `0x8071` effect.
@@ -236,9 +256,11 @@ fn cluster_effect(
     RgbClusterEffect {
         kind,
         color,
-        period_ms: zone
-            .and_then(|zone| zone.period_ms)
-            .unwrap_or(lighting.effect_period_ms),
+        period_ms: period_for_effect(
+            kind,
+            zone.and_then(|zone| zone.period_ms)
+                .unwrap_or(lighting.effect_period_ms),
+        ),
         intensity: lighting.scale_intensity(
             zone.and_then(|zone| zone.intensity)
                 .unwrap_or(lighting.effect_intensity),
