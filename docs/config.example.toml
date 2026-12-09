@@ -127,7 +127,9 @@ glide_ms = 600
 host_switch_targets = ["receiver:aabbccdd:slot:1"]
 fn_lock = false
 # Keyboard only. Not the colour scale in lighting.brightness. Omitted leaves
-# the keyboard's own values. Neither write is stored with set_nv_config.
+# the keyboard's own values. The timeout write is the live 0x8071 function 7,
+# not set_nv_config. hardware_brightness is written only when 0x8040 reports
+# transient brightness; otherwise the set is refused so the stored value stays.
 # hardware_brightness = 25
 # idle_timeout_s = 60
 # sleep_timeout_s = 300

@@ -104,8 +104,10 @@ color = "1A5FB4"
 
 # Ao lado de lighting, não dentro. Não é o scale da cor.
 # 65535 num timeout significa nunca. Omitir deixa o valor do teclado.
+# hardware_brightness fica de fora neste aparelho: o 0x8040 não é transient
+# e a função 2 gravaria o valor. Não há escrita volátil, por isso o --set
+# é recusado.
 [devices.<chave>]
-hardware_brightness = 25
 idle_timeout_s = 60
 sleep_timeout_s = 300
 ```
@@ -131,8 +133,10 @@ grava `enabled` / cor / brilho. `openlogi diag lighting --effect` escreve o
 efeito `0x8071` (ou `onboard`, que larga o controle). A cor é obrigatória
 em `static`, `disabled`, `breathe` e `ripple`; `cycle`, `wave` e `onboard`
 não a pedem. `--period-ms` de um ripple tem de estar entre 2 e 200; omitir
-usa o período do teclado, não 5000. `openlogi diag brightness` e
-`openlogi diag rgb-power` lêem e escrevem o `0x8040` e os timeouts ao vivo.
+usa o período do teclado, não 5000. `openlogi diag brightness` lê o
+`0x8040`. `--set` só escreve quando o aparelho marca o brilho como
+transient; no G915 X (`0x03`) é recusado, para não gravar o valor. 
+`openlogi diag rgb-power` lê e escreve os timeouts ao vivo.
 
 ### Como convive com os PRs do upstream
 
@@ -158,7 +162,7 @@ usado pelo agente.
 | Idle effect | `0x8071` efeito em `PowerModeTarget::PowerSave`, mais `getRgbPowerMode` | Não tem. Tipos existem (`RgbPowerMode`, `PowerModeTarget`); o agente não os chama | médio | médio. O idle ao vivo do dump não tem a forma do gravado |
 | Idle timeout / Sleep timeout | `0x8071` `get/set_power_mode_config` | Tem, config ao vivo. `set_rgb_power_timeouts_on` lê as flags e escreve só os dois segundos. Sem `set_nv_config` | feito | baixo: RAM. No G915 X lido em 08/12: 60 s e 300 s, flags 0 |
 | Luz por tecla | `0x8081` | Parcial: cor única em todas as zonas. `PerKeyV2Target::paint` em `write/lighting.rs` | grande (mapa de teclas + UI) | médio: exige o lease `0x8071`, senão o firmware tapa o quadro. Não gravar o quadro |
-| Brilho de hardware (lido: 25 ao vivo) | `0x8040` | Tem, separado do scale do host. `set_hardware_brightness_on` recusa o que `get_info` não aceita | feito | médio: capabilities `0x03` não incluem transient, por isso a escrita pode mudar o valor gravado. O comando avisa |
+| Brilho de hardware (lido: 25 ao vivo) | `0x8040` | Leitura sim. Escrita só se `TRANSIENT` estiver no byte de capabilities. No G915 X (`0x03`) `set_hardware_brightness_on` recusa e não chama a função 2 | feito para ler; escrita bloqueada neste aparelho | baixo: não grava. Não há caminho volátil na função 2 |
 | Bateria 36%, a descarregar | `0x1004` v5 | Tem leitura. `read_battery` em `crates/openlogi-device/src/inventory/features.rs` | feito | baixo: só leitura |
 | Report rate 8 ms | não está na tabela de 35 features (`0x8060`/`0x8061` ausentes) | O agente sabe report rate para quem tem `0x8060`/`0x8061` (`set_report_rate_on`). Neste teclado a capability fica falsa | nenhum até uma leitura mostrar a feature | não escrever `0x8061` num aparelho que não a tem |
 | Perfis onboard | `0x8101` v0 | Não tem. O agente modela `0x8100` (`get_onboard` em `write/onboard.rs`), que este teclado não anuncia | grande | alto: escrever perfil é flash e pode substituir o mapa de teclas do firmware |
@@ -181,7 +185,7 @@ Cada um cabe numa revisão. Nenhum grava EEPROM salvo o que diz «gravar».
 2. **Leitura.** `openlogi diag` imprime clusters, `effect_id`, capabilities, sw control, power-mode config e brilho `0x8040`, sem `set*`. Confirma os parâmetros do Wave/Ripple no aparelho real.
 3. **Feito.** Efeitos voláteis `0x8071`: schema da seção 1, CLI, escrita RAM, reaplicar na reconexão. Sem UI. `enabled = false` continua a largar o lease. Sem `0x8070`.
 4. **Feito.** Repintar depois do idle, só com lease activo, a reenviar o efeito do passo 3 (ou a devolver o onboard se `enabled = false`). O claim pede as notificações de actividade e não toma `POWER_MODES`. O `#2751` toma esse bit; este não.
-5. **Feito.** Brilho `0x8040` separado do scale do host. O intervalo vem de `get_info`. Sem `set_nv_config`. Neste aparelho o byte de capabilities é `0x03` (brilho de hardware e eventos, sem transient).
+5. **Feito como leitura.** Brilho `0x8040` separado do scale do host. O intervalo vem de `get_info`. Sem `set_nv_config`. Neste aparelho o byte de capabilities é `0x03` (brilho de hardware e eventos, sem transient). A função 2 não tem flag volátil, por isso `--set` fica bloqueado e o valor gravado não muda.
 6. **Feito.** Timeouts de idle e sleep via `set_power_mode_config`, ao vivo, com as flags devolvidas como foram lidas. `0` é recusado; `65535` é nunca. `persist = true` continua fora: não há escrita NV.
 7. **Quadro `0x8081` por tecla**, por baixo do lease, volátil. O efeito de zona e o quadro não se pisam: o efeito `static` é a base, como `apply_per_key` já faz para a cor única.
 8. **`0x8101` só leitura** (perfil activo, lista). Escrita noutro PR, com o risco de flash no título.

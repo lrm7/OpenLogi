@@ -667,10 +667,12 @@ able to take it until a power cycle.
   request.
 - **`0x8040` brightness and the `0x8071` timeouts are live values.** They
   are not the host colour scale, and neither write calls `set_nv_config`.
-  Brightness is accepted only inside the range `get_info` reports. A
-  timeout is `1..=65534` seconds, or `65535` for never. The G915 X
-  capability byte does not include transient brightness, so a write may
-  also change the stored value; the command says so.
+  Brightness is accepted only inside the range `get_info` reports, and
+  only when the capability byte includes transient brightness. Function 2
+  has no volatile flag. The G915 X byte is `0x03` (hardware brightness and
+  events, not transient), so `diag brightness --set` and the reconnect
+  write are refused and the stored value stays. A timeout is `1..=65534`
+  seconds, or `65535` for never.
 - **The exit waits for writes already running.** It refuses new lighting
   writes first, then gives running ones a bounded wait to record their
   leases, so a first write that claims while the agent quits is still handed

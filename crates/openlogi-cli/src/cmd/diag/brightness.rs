@@ -1,8 +1,9 @@
 //! `openlogi diag brightness` — read or set HID++ 0x8040 brightness.
 //!
 //! This is the keyboard's brightness, not the host colour scale. Nothing is
-//! written to config.toml. A device that does not mark the value transient
-//! may store it; the command says so and still writes the live value.
+//! written to config.toml. Function 2 has no volatile flag. When the device
+//! does not mark brightness transient, `--set` is refused so the stored
+//! value stays as it is.
 
 use anyhow::{Context, Result};
 use clap::Args;
@@ -35,8 +36,9 @@ pub async fn run(args: BrightnessArgs) -> Result<()> {
         return Ok(());
     };
     if !before.transient {
-        println!(
-            "  this keyboard does not mark brightness transient; the live write may also change the stored value"
+        anyhow::bail!(
+            "refusing --set {value}: 0x8040 brightness is not transient on {name}, so function 2 would change the stored value. There is no volatile brightness write. The current value ({}) was left as read",
+            before.current
         );
     }
     let after = openlogi_hid::set_hardware_brightness(&route, value)
