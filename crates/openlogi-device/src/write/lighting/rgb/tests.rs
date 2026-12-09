@@ -6,8 +6,9 @@ use openlogi_core::color::Rgb;
 use crate::channel::scripted::{ScriptedRawHidChannel, feature_error, scripted_channel};
 use crate::write::lighting::rgb::RgbControlLease;
 use crate::write::{
-    HidppFeatureErrorKind, HidppOperation, LightingMethod, LightingWrite, RgbAnimation,
-    RgbClusterEffect, WriteError, apply_lighting_off, period_for_effect, release_rgb_control,
+    CachedResume, HidppFeatureErrorKind, HidppOperation, LightingMethod, LightingWrite,
+    RgbAnimation, RgbClaimBytes, RgbClusterEffect, WriteError, apply_lighting_off,
+    period_for_effect, release_rgb_control,
 };
 use crate::{DeviceRoute, SharedChannel};
 use hidpp::feature::rgb_effects::{EventsNotificationFlags, SwControlFlags};
@@ -931,10 +932,11 @@ fn is_cluster_info(report: &[u8]) -> bool {
 #[tokio::test]
 async fn cached_index_claims_before_the_cluster_walk() {
     let (shared, handle) = device(response).await;
-    write()
-        .resume_at_index(&shared, 8, || false, || true)
+    let resumed = write()
+        .resume_at_index(&shared, 8, Some(UNIT), || false, || true)
         .await
         .expect("cached index");
+    assert!(matches!(resumed, CachedResume::Painted(_)));
     let reports = handle.written_reports();
     assert!(
         reports.iter().all(|report| !looks_up_rgb(report)),
@@ -968,9 +970,16 @@ async fn cached_index_claims_before_the_cluster_walk() {
 
 #[tokio::test]
 async fn an_invalid_cached_index_does_not_claim() {
-    let (shared, handle) = device(|request| Some(feature_error(request, 6))).await;
+    let (shared, handle) = device(|request| {
+        if request[2] == 8 && request[3] >> 4 == 5 {
+            Some(feature_error(request, 6))
+        } else {
+            response(request)
+        }
+    })
+    .await;
     let error = write()
-        .resume_at_index(&shared, 8, || false, || true)
+        .resume_at_index(&shared, 8, Some(UNIT), || false, || true)
         .await
         .expect_err("invalid index");
     assert_eq!(
@@ -1004,7 +1013,7 @@ async fn a_broken_pipe_does_not_claim_or_retry() {
         },
     );
     let error = write()
-        .resume_at_index(&shared, 8, || false, || true)
+        .resume_at_index(&shared, 8, Some(UNIT), || false, || true)
         .await
         .expect_err("broken pipe");
     match error {
@@ -1013,12 +1022,129 @@ async fn a_broken_pipe_does_not_claim_or_retry() {
     }
     assert!(control_writes(&handle.written_reports()).is_empty());
     assert_eq!(
+        handle.written_reports().len(),
+        1,
+        "one read, no retry and no claim"
+    );
+}
+
+fn effect_rejected(request: &[u8]) -> Option<Vec<u8>> {
+    if request.len() >= 4 && request[2] == 8 && request[3] >> 4 == 1 {
+        return Some(feature_error(request, 2));
+    }
+    response(request)
+}
+
+fn fail_restore(request: &[u8]) -> bool {
+    request.len() >= 6
+        && request[2] == 8
+        && request[3] >> 4 == 5
+        && request[4] == 1
+        && request[5] == PREVIOUS[1]
+}
+
+fn is_sw_control(report: &[u8]) -> bool {
+    report.len() >= 4 && report[2] == 8 && report[3] >> 4 == 5
+}
+
+#[tokio::test]
+async fn a_failed_repaint_restores_the_claim() {
+    let (shared, handle) = device(effect_rejected).await;
+    let error = write()
+        .resume_at_index(&shared, 8, Some(UNIT), || false, || true)
+        .await
+        .expect_err("repaint");
+    assert_eq!(
+        error,
+        WriteError::HidppFeature {
+            operation: HidppOperation::Lighting,
+            feature_hex: 0x8071,
+            kind: HidppFeatureErrorKind::InvalidArgument,
+        }
+    );
+    assert_eq!(
+        control_writes(&handle.written_reports()),
+        [CLAIM.as_slice(), PREVIOUS.as_slice()]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_restore_keeps_the_claim_owned() {
+    let (raw, handle) = ScriptedRawHidChannel::with_failing_writes(effect_rejected, fail_restore);
+    let channel = scripted_channel(raw).await;
+    let shared = SharedChannel::new(
+        channel,
+        DeviceRoute::Unifying {
+            receiver_uid: "rgb-test".into(),
+            slot: 3,
+        },
+    );
+    let resumed = write()
+        .resume_at_index(&shared, 8, Some(UNIT), || false, || true)
+        .await
+        .expect("claim stays owned");
+    let CachedResume::ClaimHeld(lease) = resumed else {
+        panic!("the unrestored claim must stay with the caller");
+    };
+    assert_eq!(
+        lease.previous(),
+        RgbClaimBytes {
+            control: PREVIOUS[1],
+            events: PREVIOUS[2],
+        }
+    );
+    assert!(lease.continues(&self::lease(PREVIOUS[1], Some(UNIT))));
+    assert_eq!(lease.feature_index(), 8);
+    assert_eq!(
+        control_writes(&handle.written_reports()),
+        [CLAIM.as_slice(), PREVIOUS.as_slice()]
+    );
+}
+
+#[tokio::test]
+async fn a_different_unit_does_not_claim() {
+    let (shared, handle) = device(unit(response, Some(OTHER_UNIT))).await;
+    let error = write()
+        .resume_at_index(&shared, 8, Some(UNIT), || false, || true)
+        .await
+        .expect_err("different unit");
+    assert_eq!(error, WriteError::DeviceNotFound);
+    let reports = handle.written_reports();
+    assert!(
+        reports
+            .iter()
+            .all(|report| !is_sw_control(report) && !is_effect(report)),
+        "a different unit is not written"
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_unit_does_not_claim() {
+    let (shared, handle) = device(|request| {
+        if is_unit_id_read(request) {
+            Some(feature_error(request, 4))
+        } else {
+            response(request)
+        }
+    })
+    .await;
+    let error = write()
+        .resume_at_index(&shared, 8, Some(UNIT), || false, || true)
+        .await
+        .expect_err("unit unreadable");
+    assert_eq!(
+        error,
+        WriteError::HidppFeature {
+            operation: HidppOperation::Lighting,
+            feature_hex: 0x0003,
+            kind: HidppFeatureErrorKind::HwError,
+        }
+    );
+    assert!(
         handle
             .written_reports()
             .iter()
-            .filter(|report| report[2] == 8 && report[3] >> 4 == 5)
-            .count(),
-        1,
-        "one read, no retry"
+            .all(|report| !is_sw_control(report)),
+        "an unread unit is not claimed"
     );
 }

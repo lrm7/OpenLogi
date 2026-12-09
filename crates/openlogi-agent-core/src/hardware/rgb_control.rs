@@ -24,6 +24,25 @@ pub(crate) fn cached_feature_index(route: &DeviceRoute) -> Option<u8> {
         .map(|held| held.lease.feature_index())
 }
 
+/// Whether `route` has a lease, and the unit ID that lease recorded.
+pub(crate) enum CachedUnit {
+    /// This session holds no lease for the route.
+    Missing,
+    /// The lease names this unit. `None` is a device that reported no `0x0003`.
+    Held(Option<[u8; 4]>),
+}
+
+/// The unit ID on the lease this session holds for `route`.
+pub(crate) fn cached_unit(route: &DeviceRoute) -> CachedUnit {
+    SESSION
+        .lock()
+        .held
+        .get(&route.to_string())
+        .map_or(CachedUnit::Missing, |held| {
+            CachedUnit::Held(held.lease.unit())
+        })
+}
+
 /// Leases keyed by route, each bound to the connection `B` it was taken
 /// through, and the gate that lets the exit wait for writes still running.
 pub(crate) struct Leases<B, L> {

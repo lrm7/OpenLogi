@@ -33,7 +33,7 @@ use super::{
 
 mod rgb;
 
-pub use rgb::RgbControlLease;
+pub use rgb::{CachedResume, RgbControlLease};
 
 /// HID++ `PerKeyLighting` (`0x8080`) — streams each key's colour individually.
 /// Its feature *index* varies per device, so it's resolved at runtime.
@@ -409,17 +409,30 @@ impl LightingWrite {
 
     /// Claim and paint using a feature index the session already resolved.
     ///
-    /// Does not ask the root feature for `0x8071`. A broken pipe, a timeout,
-    /// or an index the device rejects returns without a second try. The
-    /// caller then uses [`Self::apply_on`].
+    /// `expected_unit` is the unit ID on the lease already held for this
+    /// device. A different unit, or a unit that cannot be read, returns
+    /// before any `0x8071` write. Does not ask the root feature for
+    /// `0x8071`. A broken pipe, a timeout, or an index the device rejects
+    /// returns without a second try. The caller then uses [`Self::apply_on`].
+    /// [`CachedResume::ClaimHeld`] means the claim landed and the previous
+    /// flags could not be put back: record that lease, and still paint.
     pub async fn resume_at_index(
         self,
         shared: &SharedChannel,
         feature_index: u8,
+        expected_unit: Option<[u8; 4]>,
         cancelled: impl Fn() -> bool,
         available: impl Fn() -> bool,
-    ) -> Result<Option<RgbControlLease>, WriteError> {
-        rgb::resume_cached(self, shared, feature_index, cancelled, available).await
+    ) -> Result<CachedResume, WriteError> {
+        rgb::resume_cached(
+            self,
+            shared,
+            feature_index,
+            expected_unit,
+            cancelled,
+            available,
+        )
+        .await
     }
 
     /// Paint through `0x8081`. With an `0x8071` effect engine the frame goes

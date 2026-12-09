@@ -80,6 +80,27 @@ impl RgbControlLease {
             events: self.events.bits(),
         }
     }
+
+    /// Unit ID (`0x0003`) of the device this claim was taken from.
+    ///
+    /// `None` when that device has no `0x0003`. A resume compares it with the
+    /// device now answering before it writes.
+    #[must_use]
+    pub fn unit(self) -> Option<[u8; 4]> {
+        self.device
+    }
+}
+
+/// What a cached-index resume left asserted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CachedResume {
+    /// The claim and the volatile effect are on the device.
+    Painted(RgbControlLease),
+    /// The claim is on the device and putting the previous flags back failed.
+    ///
+    /// The caller records the lease, so leaving still restores those flags,
+    /// and still paints through the ordinary path. The effect was not applied.
+    ClaimHeld(RgbControlLease),
 }
 
 /// The `0x8071` effect engine and the Static effect each cluster offers,
@@ -689,18 +710,29 @@ fn effect_params(effect: super::RgbClusterEffect, period_ms: u16) -> ClusterEffe
 /// Claim `0x8071` at `feature_index` and paint `write` without asking the
 /// root feature for that index.
 ///
-/// The read that checks the index uses [`RESUME_ATTEMPT`]. A broken pipe, a
-/// timeout, or an invalid index returns before [`RgbEffectsFeature::set_sw_control`].
+/// `expected_unit` is the unit ID on the lease this session already holds.
+/// It is read again, through `0x0003`, before any `0x8071` write. A different
+/// ID, or a read that fails, returns before [`RgbEffectsFeature::set_sw_control`].
+/// The read that checks the index uses [`RESUME_ATTEMPT`], as does the unit
+/// read. A broken pipe, a timeout, or an invalid index returns the same way.
 /// After a claim lands, a later failure restores the flags read before it.
+/// When that restore also fails, [`CachedResume::ClaimHeld`] carries the
+/// lease: the caller records it so the claim still has an owner.
 pub(super) async fn resume_cached(
     write: LightingWrite,
     shared: &crate::SharedChannel,
     feature_index: u8,
+    expected_unit: Option<[u8; 4]>,
     cancelled: impl Fn() -> bool,
     available: impl Fn() -> bool,
-) -> Result<Option<RgbControlLease>, WriteError> {
+) -> Result<CachedResume, WriteError> {
     let channel = Arc::clone(shared.channel());
     let index = shared.device_index();
+    let unit = read_unit(&channel, index).await?;
+    if unit != expected_unit {
+        debug!(?expected_unit, ?unit, "rgb resume skipped");
+        return Err(WriteError::DeviceNotFound);
+    }
     let feature = RgbEffectsFeature::new(Arc::clone(&channel), index, feature_index);
     let previous = match feature.get_sw_control_within(RESUME_ATTEMPT).await {
         Ok(previous) => previous,
@@ -740,27 +772,62 @@ pub(super) async fn resume_cached(
         None => super::HostLighting::Paint(color),
     };
     let painted = paint_claimed(&channel, index, feature_index, &host, color, fresh, &scope).await;
+    let lease = RgbControlLease {
+        control: previous.control,
+        events: previous.events,
+        device: unit,
+        feature_index,
+    };
     match painted {
-        Ok(unit) => Ok(Some(RgbControlLease {
-            control: previous.control,
-            events: previous.events,
-            device: unit,
-            feature_index,
-        })),
+        Ok(()) => Ok(CachedResume::Painted(lease)),
         Err(error) => {
             if let Err(restore_error) = feature
                 .set_sw_control(previous.control, previous.events)
                 .await
             {
+                // The claim is on the device and the previous flags did not
+                // go back. Returning the lease is what keeps it owned: the
+                // caller records it for the exit guard, and a failed resume
+                // still lets reconciliation paint, including when that
+                // reconciliation already skipped.
                 debug!(?error, ?restore_error, "rgb resume skipped");
-                return Err(classify(restore_error));
+                return Ok(CachedResume::ClaimHeld(lease));
             }
             Err(error)
         }
     }
 }
 
-/// Discover and paint after the claim. `Err` leaves the caller to restore.
+/// The unit ID now answering on `index`, read once and bounded by
+/// [`RESUME_ATTEMPT`]. `Ok(None)` is a device with no `0x0003`.
+async fn read_unit(channel: &Arc<HidppChannel>, index: u8) -> Result<Option<[u8; 4]>, WriteError> {
+    let root = hidpp::feature::root::RootFeature::new(Arc::clone(channel), index, 0);
+    let found = match root.get_feature_within(0x0003, RESUME_ATTEMPT).await {
+        Ok(found) => found,
+        Err(error) => {
+            debug!(?error, "rgb resume skipped");
+            return Err(classify_feature(error, 0x0003));
+        }
+    };
+    let Some(found) = found else {
+        return Ok(None);
+    };
+    let info = hidpp::feature::device_information::DeviceInformationFeature::new(
+        Arc::clone(channel),
+        index,
+        found.index,
+    );
+    match info.get_device_info_within(RESUME_ATTEMPT).await {
+        Ok(info) => Ok(Some(info.unit_id)),
+        Err(error) => {
+            debug!(?error, "rgb resume skipped");
+            Err(classify_feature(error, 0x0003))
+        }
+    }
+}
+
+/// Discover and paint after the claim. The unit ID was already checked.
+/// `Err` leaves the caller to restore.
 async fn paint_claimed(
     channel: &Arc<HidppChannel>,
     index: u8,
@@ -769,12 +836,8 @@ async fn paint_claimed(
     color: Rgb,
     fresh: bool,
     scope: &WriteScope<impl Fn() -> bool, impl Fn() -> bool>,
-) -> Result<Option<[u8; 4]>, WriteError> {
+) -> Result<(), WriteError> {
     let paint_on = RgbEffectsFeature::new(Arc::clone(channel), index, feature_index);
-    let mut device = scope.read(device(channel, index)).await?;
-    let unit = scope
-        .read(unit_id(&mut device, HidppOperation::Lighting))
-        .await?;
     let clusters = discover(&paint_on, scope).await?;
     let (statics, complete) = static_effects(&clusters);
     if !complete {
@@ -785,7 +848,7 @@ async fn paint_claimed(
     }
     let engine = RgbEngine {
         feature: Arc::new(paint_on),
-        unit,
+        unit: None,
         clusters,
         statics,
         complete,
@@ -799,14 +862,18 @@ async fn paint_claimed(
         scope.check()?;
         engine.repaint_held(host, Some(color), scope).await?;
     }
-    Ok(unit)
+    Ok(())
 }
 
 fn classify(error: Hidpp20Error) -> WriteError {
+    classify_feature(error, FEATURE)
+}
+
+fn classify_feature(error: Hidpp20Error, feature_hex: u16) -> WriteError {
     match error {
         Hidpp20Error::Channel(ChannelError::Timeout) => WriteError::RequestTimedOut {
             operation: HidppOperation::Lighting,
         },
-        other => classify_hidpp_error(other, HidppOperation::Lighting, FEATURE),
+        other => classify_hidpp_error(other, HidppOperation::Lighting, feature_hex),
     }
 }

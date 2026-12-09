@@ -4,15 +4,29 @@
 //!
 //! The full reconciliation still runs. When this path has claimed and painted
 //! the same lighting, that reconciliation does not claim again. A broken
-//! pipe, a timeout, or an index the device rejects leaves no stamp that would
-//! suppress the reconciliation's own paint.
+//! pipe, a timeout, a different unit, or an index the device rejects leaves
+//! no stamp that would suppress the reconciliation's own paint. A claim that
+//! could not be restored is recorded anyway, so leaving still puts the
+//! previous flags back and the reconciliation still paints.
+//!
+//! Left as they are:
+//!
+//! - A reconciliation that is already inside its probe can claim once more
+//!   before this resume's stamp is visible. The later claim finds control
+//!   already held.
+//! - A type `00` can arrive after the claim and before the idle listener is
+//!   armed. That notice is not what switches events to `02`.
+//! - The link queue holds eight notices. One past that is dropped; the
+//!   reconciliation still paints.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use openlogi_core::config::Lighting;
 use openlogi_hid::inventory::events::RgbLinkNotice;
-use openlogi_hid::write::{HostLighting, LightingMethod, LightingWrite, host_lighting};
+use openlogi_hid::write::{
+    CachedResume, HostLighting, LightingMethod, LightingWrite, host_lighting,
+};
 use openlogi_hid::{DeviceRoute, SharedChannel};
 use tracing::debug;
 
@@ -116,6 +130,8 @@ struct Choice {
     route: DeviceRoute,
     feature_index: u8,
     lighting: Lighting,
+    /// Unit ID on the lease already held. `None` is a device with no `0x0003`.
+    unit: Option<[u8; 4]>,
 }
 
 /// The known keyboard `link` names, when this session already has its
@@ -168,10 +184,16 @@ fn choose(link: &RgbLinkNotice, installed: &DeviceAccess) -> Option<Choice> {
         },
         rgb_wake::latest,
     )?;
+    // No lease means there is no unit to compare, so the fast path does not
+    // write. `Held(None)` is a real lease for a device without `0x0003`.
+    let rgb_control::CachedUnit::Held(unit) = rgb_control::cached_unit(&route) else {
+        return None;
+    };
     Some(Choice {
         route,
         feature_index,
         lighting,
+        unit,
     })
 }
 
@@ -273,12 +295,22 @@ async fn drive(access: &DeviceAccess, choice: &Choice, channel: &SharedChannel) 
     if !available() {
         return false;
     }
-    let lease = match write
-        .resume_at_index(channel, choice.feature_index, || false, &available)
+    let (lease, painted) = match write
+        .resume_at_index(
+            channel,
+            choice.feature_index,
+            choice.unit,
+            || false,
+            &available,
+        )
         .await
     {
-        Ok(Some(lease)) => lease,
-        Ok(None) => return false,
+        Ok(CachedResume::Painted(lease)) => (lease, true),
+        // The claim is on the device and the restore write failed. Record
+        // the lease even when reconciliation already skipped its paint:
+        // leaving restores the previous flags, and `false` makes
+        // [`finish_stamp`] paint the ordinary way.
+        Ok(CachedResume::ClaimHeld(lease)) => (lease, false),
         Err(error) => {
             debug!(?error, "rgb resume skipped");
             return false;
@@ -288,10 +320,10 @@ async fn drive(access: &DeviceAccess, choice: &Choice, channel: &SharedChannel) 
     let feature_index = lease.feature_index();
     let current_turn = turn.is_current();
     turn.record(&choice.route, channel.downgrade(), lease);
-    if current_turn {
+    if painted && current_turn {
         rgb_wake::arm(&choice.route, channel, feature_index, previous);
     }
-    true
+    painted
 }
 
 /// Resume control of the keyboard `link` names, when this session already
@@ -398,6 +430,9 @@ mod tests {
 
     #[test]
     fn a_resume_already_skipped_by_reconcile_paints_when_it_fails() {
+        // Also the path after `CachedResume::ClaimHeld`: the claim is
+        // recorded for the exit guard, and this still asks for a paint
+        // when the skip was already consumed.
         let route = route(5);
         let lighting = lit();
         let generation = begin_stamp(&route, lighting.clone());
