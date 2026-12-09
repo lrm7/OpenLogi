@@ -38,7 +38,7 @@ impl PhysicalDeviceKey {
         [serial, unit]
             .into_iter()
             .flatten()
-            .any(|key| key == self.as_str())
+            .any(|key| key.eq_ignore_ascii_case(self.as_str()))
     }
 }
 
@@ -133,9 +133,8 @@ impl Config {
             .and_then(|key| PhysicalDeviceKey::parse(&key))
         {
             let holds_settings = |key: &str| {
-                self.devices
-                    .get(key)
-                    .is_some_and(DeviceConfig::holds_settings)
+                self.device_entry(key)
+                    .is_some_and(|(_, device)| device.holds_settings())
             };
             let legacy = stable
                 .physical_key()

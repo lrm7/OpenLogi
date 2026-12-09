@@ -902,6 +902,21 @@ fn run_isolated_linux_reconcile_subprocess(test_name: &str) -> IsolatedLinuxReco
 /// [`super::reconcile`] leaves this test failing while the direct
 /// `reconcile_xdg_autostart_at` tests still pass.
 #[test]
+fn a_checkout_build_is_not_an_installed_agent() {
+    assert!(uninstalled_agent(Path::new("/usr/bin/openlogi-agent")).is_none());
+    assert!(uninstalled_agent(Path::new("/usr/local/bin/openlogi-agent")).is_none());
+    assert!(uninstalled_agent(Path::new("/opt/openlogi/bin/openlogi-agent")).is_none());
+    assert!(
+        uninstalled_agent(Path::new(
+            "/home/dev/OpenLogi/target/release/openlogi-agent"
+        ))
+        .is_some()
+    );
+    assert!(uninstalled_agent(Path::new("/tmp/openlogi-agent")).is_some());
+    assert!(uninstalled_agent(Path::new("/tmp/openlogi-agent-test")).is_none());
+}
+
+#[test]
 fn linux_reconcile_manages_xdg_autostart() {
     const TEST: &str = "autostart::linux::tests::linux_reconcile_manages_xdg_autostart";
     if std::env::var_os("OPENLOGI_LINUX_RECONCILE_XDG_CHILD").is_none() {
@@ -918,6 +933,59 @@ fn linux_reconcile_manages_xdg_autostart() {
         assert!(
             calls.contains("enable"),
             "reconcile must enable the unit via the stub, not host systemctl"
+        );
+        return;
+    }
+
+    reconcile(true);
+}
+
+/// `OPENLOGI_NO_AUTOSTART` leaves the home directory and systemd alone.
+#[test]
+fn linux_reconcile_skips_autostart_when_asked() {
+    const TEST: &str = "autostart::linux::tests::linux_reconcile_skips_autostart_when_asked";
+    if std::env::var_os("OPENLOGI_LINUX_RECONCILE_XDG_CHILD").is_none() {
+        let config = tempfile::tempdir().expect("isolated config home");
+        let data = tempfile::tempdir().expect("isolated data home");
+        let stub_bin = tempfile::tempdir().expect("stub systemctl bin");
+        let log = config.path().join("systemctl-stub.log");
+        install_fake_systemctl(stub_bin.path(), &log).expect("stub systemctl");
+        let path = match std::env::var_os("PATH") {
+            Some(host) => {
+                let mut combined = stub_bin.path().as_os_str().to_owned();
+                combined.push(":");
+                combined.push(host);
+                combined
+            }
+            None => stub_bin.path().as_os_str().to_owned(),
+        };
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", TEST, "--nocapture"])
+            .env("OPENLOGI_LINUX_RECONCILE_XDG_CHILD", "1")
+            .env("OPENLOGI_NO_AUTOSTART", "1")
+            .env("PATH", path)
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("XDG_DATA_HOME", data.path())
+            .output()
+            .expect("isolated reconcile subprocess");
+        assert!(
+            output.status.success(),
+            "reconcile subprocess failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !config
+                .path()
+                .join("autostart")
+                .join(AUTOSTART_ENTRY_NAME)
+                .exists(),
+            "autostart must not be written"
+        );
+        assert!(
+            !log.exists(),
+            "systemctl must not be called: {}",
+            std::fs::read_to_string(&log).unwrap_or_default()
         );
         return;
     }

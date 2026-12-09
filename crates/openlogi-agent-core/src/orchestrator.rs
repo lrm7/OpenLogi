@@ -21,7 +21,7 @@ use openlogi_core::binding::{
 use openlogi_core::bindings::{bindings_on_page, button_bindings_for, oshook_gestures_for};
 use openlogi_core::config::{
     AppSettings, Config, ConfigRevision, GKeyOwner, GamingKeyMode, LightSettings,
-    MouseProfileTarget, canonical_device_key,
+    LightingConfigMatch, MouseProfileTarget, canonical_device_key,
 };
 use openlogi_core::device::{
     BatteryInfo, Capabilities, ChangedOnLight, DeviceInventory, DeviceKind, LightCapabilities,
@@ -1949,9 +1949,53 @@ impl Orchestrator {
     /// it, not `self.devices`, which still holds the previous inventory while
     /// [`Self::refresh_inventory`] runs: there `dev` and the keyboards that
     /// came online with it would still look offline.
+    /// Log whether `dev`'s lighting block matched, then apply it.
+    ///
+    /// A keyboard with no block is logged too, so a dark keyboard is visible
+    /// in the default info log. Other devices are logged only when a block
+    /// matches.
+    fn apply_configured_lighting(&self, dev: &AgentDevice, route: &DeviceRoute, route_key: &str) {
+        let key = &dev.config_key;
+        let lighting =
+            self.config
+                .match_lighting(key, route_key, dev.serial.as_deref(), dev.unit_id);
+        let reason = lighting.reason();
+        if dev.kind == DeviceKind::Keyboard
+            || matches!(lighting, LightingConfigMatch::Matched { .. })
+        {
+            if let LightingConfigMatch::Matched {
+                key: matched,
+                lighting,
+                ..
+            } = &lighting
+            {
+                info!(
+                    resolved = %key,
+                    matched,
+                    reason,
+                    effect = ?lighting.effect,
+                    enabled = lighting.enabled,
+                    "lighting config"
+                );
+            } else {
+                info!(resolved = %key, reason, "lighting config");
+            }
+        }
+        if let LightingConfigMatch::Matched { lighting, .. } = lighting {
+            crate::hardware::set_lighting_in_background(self.shared.device(route), lighting);
+        }
+    }
+
     fn reapply_volatile_settings(&self, dev: &AgentDevice, devices: &[AgentDevice]) {
         // A disabled device is left fully native — no writes of any kind.
         if !self.config.device_enabled(&dev.config_key) {
+            if dev.kind == DeviceKind::Keyboard {
+                info!(
+                    key = %dev.config_key,
+                    reason = "device disabled",
+                    "lighting config"
+                );
+            }
             return;
         }
         let Some(route) = dev.route.clone() else {
@@ -1959,7 +2003,10 @@ impl Orchestrator {
         };
         let key = &dev.config_key;
         let route_key = stable_id(dev).route_key();
-        let device = self.config.devices.get(key.as_str());
+        let device = self
+            .config
+            .device_entry(key.as_str())
+            .map(|(_, device)| device);
         let saved = saved_speed(&self.config, dev);
         let speed_write =
             saved.and_then(|saved| self.shared.pointer_speeds.reapply(key, &route, saved));
@@ -1998,9 +2045,7 @@ impl Orchestrator {
         // Off is re-applied too, but it does not write black. It hands `0x8071`
         // control back (or leaves a keyboard that already has none on its
         // onboard effect), including after a receiver replug.
-        if let Some(lighting) = device.and_then(|d| d.effective_lighting(&route_key)) {
-            crate::hardware::set_lighting_in_background(self.shared.device(&route), lighting);
-        }
+        self.apply_configured_lighting(dev, &route, &route_key);
         if let Some(settings) = device {
             if let Some(brightness) = settings.hardware_brightness {
                 crate::hardware::set_hardware_brightness_in_background(

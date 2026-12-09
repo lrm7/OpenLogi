@@ -16,7 +16,7 @@ use std::{
 };
 
 use futures::{FutureExt, channel::oneshot, select};
-use tracing::trace;
+use tracing::{debug, trace};
 
 use super::{
     AbandonedReply, ChannelError, HidppMessage, RequestOutcome, STALE_REPLY_GRACE,
@@ -519,6 +519,7 @@ pub(super) fn finish_request(
     match completion {
         PendingRequestCompletion::Response(response) => {
             observation.complete(RequestOutcome::Succeeded);
+            debug!(dev, feat, bytes = %response.hex(), "hidpp response");
             trace!(dev, feat, "hidpp response");
             Ok(response)
         }

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use hidpp::channel::HidppChannel;
 use hidpp::device::Device;
 use hidpp::feature::rgb_effects::{RgbEffectsFeature, RgbPowerMode, RgbPowerModeConfig};
+use tracing::{info, warn};
 
 use super::{HidppOperation, WriteError, classify_hidpp_error, open_feature, with_route};
 use crate::SharedChannel;
@@ -98,10 +99,28 @@ async fn write(
         .map_err(|error| classify_hidpp_error(error, HidppOperation::Lighting, FEATURE))?;
     let next = current.with_timeouts(idle_s, sleep_s);
     if next != current {
-        feature
-            .set_power_mode_config(next)
-            .await
-            .map_err(|error| classify_hidpp_error(error, HidppOperation::Lighting, FEATURE))?;
+        info!(
+            feature = "0x8071",
+            function = "set_power_mode_config",
+            idle = next.no_activity_timeout_to_power_save,
+            sleep = next.no_activity_timeout_to_off,
+            "lighting write"
+        );
+        let result = feature.set_power_mode_config(next).await;
+        match &result {
+            Ok(()) => info!(
+                feature = "0x8071",
+                function = "set_power_mode_config",
+                "lighting write ok"
+            ),
+            Err(error) => warn!(
+                feature = "0x8071",
+                function = "set_power_mode_config",
+                ?error,
+                "lighting write failed"
+            ),
+        }
+        result.map_err(|error| classify_hidpp_error(error, HidppOperation::Lighting, FEATURE))?;
     }
     Ok(timeouts(next, mode_of(&feature).await))
 }

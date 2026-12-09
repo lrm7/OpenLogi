@@ -51,6 +51,7 @@ pub use flow::{
 pub use function_key::FunctionKey;
 pub use identity::canonical_device_key;
 pub use key_trigger::{KeyModifiers, KeyTrigger, KeyboardConfig, ParseTriggerError};
+pub use per_device::LightingConfigMatch;
 pub use revision::ConfigRevision;
 pub use settings::LightSettings;
 pub use settings::{

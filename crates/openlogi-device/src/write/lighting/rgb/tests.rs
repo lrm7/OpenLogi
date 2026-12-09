@@ -857,13 +857,26 @@ async fn wave_is_written_at_the_index_the_device_lists() {
     let reports = handle.written_reports();
     assert_discovered_before_claim(&reports);
     assert_eq!(control_writes(&reports), [CLAIM.as_slice()]);
-    assert_eq!(
-        written_effects(&reports),
-        vec![
-            (0, 4, vec![0, 255, 0, 0, 0, 0, 0x13, 0x88, 100, 1], 1),
-            (1, 1, vec![0x1a, 0x5f, 0xb4, 0, 0, 0, 0, 0, 0, 0], 1),
-        ]
+    let effects = vec![
+        (0, 4, vec![0, 255, 0, 0, 0, 0, 0x13, 0x88, 100, 1], 1),
+        (1, 1, vec![0x1a, 0x5f, 0xb4, 0, 0, 0, 0, 0, 0, 0], 1),
+    ];
+    let mut twice = effects.clone();
+    twice.extend(effects);
+    assert_eq!(written_effects(&reports), twice);
+}
+
+#[tokio::test]
+async fn an_already_held_claim_writes_the_effect_once() {
+    let write = animated(
+        effect_params(LightingEffect::Wave, Rgb::new(0x62, 0xa0, 0xea), 5000),
+        None,
     );
+    let (shared, handle) = device(held(g915_like(4))).await;
+    write.apply_on(&shared, || false, || true).await.unwrap();
+    let effects = written_effects(&handle.written_reports());
+    assert_eq!(effects.len(), 2, "control was already held");
+    assert_eq!(effects[0].1, 4);
 }
 
 #[tokio::test]

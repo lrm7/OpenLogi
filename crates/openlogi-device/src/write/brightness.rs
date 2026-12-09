@@ -10,6 +10,7 @@ use std::sync::Arc;
 use hidpp::channel::HidppChannel;
 use hidpp::device::Device;
 use hidpp::feature::brightness_control::{BrightnessCapabilities, BrightnessControlFeature};
+use tracing::{info, warn};
 
 use super::{HidppOperation, WriteError, classify_hidpp_error, open_feature, with_route};
 use crate::SharedChannel;
@@ -104,6 +105,11 @@ async fn write(
         .capabilities
         .contains(BrightnessCapabilities::TRANSIENT)
     {
+        info!(
+            feature = "0x8040",
+            function = "set_brightness",
+            "refused: the device would store function 2"
+        );
         return Err(WriteError::Hidpp(
             "0x8040 brightness is not transient on this device, so function 2 would change the stored value. There is no volatile brightness write".to_owned(),
         ));
@@ -119,10 +125,29 @@ async fn write(
         .await
         .map_err(|error| classify_hidpp_error(error, HidppOperation::Lighting, FEATURE))?;
     if current != value {
-        feature
-            .set_brightness(value)
-            .await
-            .map_err(|error| classify_hidpp_error(error, HidppOperation::Lighting, FEATURE))?;
+        info!(
+            feature = "0x8040",
+            function = "set_brightness",
+            value,
+            "lighting write"
+        );
+        let result = feature.set_brightness(value).await;
+        match &result {
+            Ok(()) => info!(
+                feature = "0x8040",
+                function = "set_brightness",
+                value,
+                "lighting write ok"
+            ),
+            Err(error) => warn!(
+                feature = "0x8040",
+                function = "set_brightness",
+                value,
+                ?error,
+                "lighting write failed"
+            ),
+        }
+        result.map_err(|error| classify_hidpp_error(error, HidppOperation::Lighting, FEATURE))?;
     }
     let current = feature
         .get_brightness()

@@ -12,7 +12,7 @@ use openlogi_core::config::Lighting;
 use openlogi_hid::write::{RgbActivityWatch, RgbWakePhase, note_rgb_activity};
 use openlogi_hid::{DeviceRoute, SharedChannel, WeakSharedChannel};
 use tokio::sync::{oneshot, watch};
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::DeviceAccess;
 
@@ -133,9 +133,12 @@ async fn listen(
             }
             activity = watch.recv() => {
                 let Some(activity) = activity else { break };
+                info!(%route, ?activity, "keyboard activity notification");
                 if !note_rgb_activity(&mut phase, activity) {
+                    info!(%route, ?activity, "activity notification did not start a repaint");
                     continue;
                 }
+                info!(%route, "repainting lighting after wake");
                 // Detach: dropping the job would cancel the repaint before it
                 // takes the route lock.
                 match access.op(&route).replay_lighting() {

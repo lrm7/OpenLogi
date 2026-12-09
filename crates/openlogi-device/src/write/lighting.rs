@@ -18,7 +18,7 @@ use hidpp::{
     nibble::U4,
     protocol::v20::{self, Hidpp20Error},
 };
-use tracing::debug;
+use tracing::{debug, info};
 
 use openlogi_core::config::{Lighting, LightingEffect};
 
@@ -817,6 +817,13 @@ impl PerKeyV2Target {
         // One request carries at most MAX_SINGLE_VALUE_ZONES ids and silently
         // ignores the rest, so the chunking is the caller's job.
         let feature = &self.feature;
+        info!(
+            index,
+            feature = "0x8081",
+            function = "set_rgb_zones_single_value",
+            zones = self.zones.len(),
+            "lighting write"
+        );
         for chunk in self.zones.chunks(MAX_SINGLE_VALUE_ZONES) {
             scope.check()?;
             retry_busy(scope, async || {
@@ -829,6 +836,14 @@ impl PerKeyV2Target {
             feature.frame_end(FramePersistence::Volatile, 0, 0).await
         })
         .await?;
+        info!(
+            index,
+            feature = "0x8081",
+            function = "frame_end",
+            zone_count = self.zones.len(),
+            persistence = "volatile",
+            "lighting write ok"
+        );
         debug!(
             index,
             zone_count = self.zones.len(),

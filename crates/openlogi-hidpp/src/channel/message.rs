@@ -83,6 +83,17 @@ impl HidppMessage {
     /// The HID++ addressing header `(device_index, feature_index, function)` —
     /// the first three payload bytes, present on both report kinds. Used only
     /// for wire tracing (OpenLogi-specific; not in upstream hidpp).
+    /// The report, including its id, as hex bytes separated by spaces.
+    pub(super) fn hex(&self) -> String {
+        let mut buf = [0u8; LONG_REPORT_LENGTH];
+        let written = self.write_raw(&mut buf);
+        buf[..written]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     pub(super) fn header(&self) -> (u8, u8, u8) {
         let payload: &[u8] = match self {
             Self::Short(payload) => payload,

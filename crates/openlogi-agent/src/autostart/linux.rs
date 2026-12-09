@@ -41,6 +41,27 @@ use tracing::{debug, info, warn};
 /// Idempotent; failures are logged, not propagated — startup must not abort
 /// because an autostart directory is read-only or systemd is unavailable.
 pub(super) fn reconcile(enabled: bool) {
+    // The parent reconcile checks this too. These tests call this function
+    // directly, so the check has to live here as well.
+    if openlogi_core::env::no_autostart() {
+        info!(
+            variable = openlogi_core::env::NO_AUTOSTART,
+            "autostart skipped"
+        );
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(reason) = uninstalled_agent(&exe)
+    {
+        info!(path = %exe.display(), reason, "autostart skipped");
+        if let Err(error) = retire_uninstalled_unit(&exe) {
+            warn!(
+                error = %error,
+                "could not remove the autostart unit of this executable"
+            );
+        }
+        return;
+    }
     if let Err(e) = apply(enabled) {
         warn!(error = %e, enabled, "agent systemd unit reconcile failed");
     }
@@ -450,6 +471,53 @@ fn unescape_systemd_exec(value: &str) -> String {
             .to_string(),
     };
     program.replace("%%", "%").replace("$$", "$")
+}
+
+/// Why a binary named `openlogi-agent` must not register itself at login.
+///
+/// The installed agent lives in a `bin` directory outside a cargo `target`
+/// tree (`/usr/bin`, `/usr/local/bin`, `/opt/.../bin`). A checkout build and
+/// a copied binary do not. Anything whose file name is not `openlogi-agent`
+/// is left to the caller: the unit tests run as a different binary and still
+/// exercise reconcile.
+fn uninstalled_agent(exe: &Path) -> Option<&'static str> {
+    if exe.file_name().is_none_or(|name| name != "openlogi-agent") {
+        return None;
+    }
+    if is_installed_agent(exe) {
+        return None;
+    }
+    Some("executable is not an installed agent")
+}
+
+fn is_installed_agent(exe: &Path) -> bool {
+    if exe
+        .components()
+        .any(|component| component.as_os_str() == "target")
+    {
+        return false;
+    }
+    exe.parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "bin")
+}
+
+/// Remove a generated unit that launches this exact non-installed binary.
+///
+/// A previous test run can leave that unit shadowing the packaged one. A
+/// unit this app did not render, or that launches a different binary, stays.
+fn retire_uninstalled_unit(exe: &Path) -> io::Result<()> {
+    let path = generated_unit_path()?;
+    let Ok(contents) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let Some(exe) = exe.to_str() else {
+        return Ok(());
+    };
+    if contents != render_unit(exe) {
+        return Ok(());
+    }
+    remove_generated_unit()
 }
 
 /// Whether two paths name the same executable.

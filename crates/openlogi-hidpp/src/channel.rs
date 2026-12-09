@@ -28,7 +28,7 @@ use std::{
 };
 
 use futures::{FutureExt, channel::oneshot, select};
-use tracing::trace;
+use tracing::{debug, trace};
 
 use crate::{nibble::U4, sync::lock};
 
@@ -557,10 +557,11 @@ impl HidppChannel {
             return Err(ChannelError::MessageTypeNotSupported);
         }
 
-        // Wire trace (off by default; `OPENLOGI_LOG=hidpp=trace`). Capture the
-        // header before `msg` is moved into the send future so the outcome line
-        // below can name the same request.
+        // Capture the header before `msg` is moved into the send future so
+        // the outcome line below can name the same request. Bytes are at
+        // debug (`OPENLOGI_LOG=debug` or `RUST_LOG=debug`); info stays quiet.
         let (dev, feat, func) = msg.header();
+        debug!(dev, feat, func, bytes = %msg.hex(), "hidpp request");
         trace!(dev, feat, func, "hidpp request");
 
         let pending_id = self.pending_message_id.fetch_add(1, Ordering::SeqCst);

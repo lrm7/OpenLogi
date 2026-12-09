@@ -15,7 +15,7 @@ use hidpp::feature::rgb_effects::{
 use hidpp::protocol::v20::Hidpp20Error;
 use openlogi_core::color::Rgb;
 use openlogi_core::config::LightingEffect;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::{
     FRAME_GAP, HidppOperation, WriteError, WriteScope, classify_hidpp_error, open_feature,
@@ -208,7 +208,15 @@ impl RgbEngine {
         params[..3].copy_from_slice(&[r, g, b]);
         for &(cluster, effect) in &self.statics {
             scope.check()?;
-            self.feature
+            info!(
+                feature = "0x8071",
+                function = "set_rgb_cluster_effect",
+                cluster,
+                effect,
+                "lighting write"
+            );
+            let result = self
+                .feature
                 .set_rgb_cluster_effect(
                     cluster,
                     effect,
@@ -216,8 +224,25 @@ impl RgbEngine {
                     RgbPersistence::VOLATILE,
                     PowerModeTarget::FullPower,
                 )
-                .await
-                .map_err(classify)?;
+                .await;
+            match &result {
+                Ok(()) => info!(
+                    feature = "0x8071",
+                    function = "set_rgb_cluster_effect",
+                    cluster,
+                    effect,
+                    "lighting write ok"
+                ),
+                Err(error) => warn!(
+                    feature = "0x8071",
+                    function = "set_rgb_cluster_effect",
+                    cluster,
+                    effect,
+                    ?error,
+                    "lighting write failed"
+                ),
+            }
+            result.map_err(classify)?;
             tokio::time::sleep(FRAME_GAP).await;
         }
         scope.check()
@@ -249,11 +274,31 @@ impl RgbEngine {
         // Recovery is owed from BEFORE sending the claim: losing its reply does
         // not mean firmware ignored it. The owner retains this future until all
         // submitted native writes and any compensation finish; no async Drop task.
+        let control = previous.control | SwControlFlags::ALL_CLUSTERS;
+        info!(
+            feature = "0x8071",
+            function = "set_sw_control",
+            control = control.bits(),
+            events = events.bits(),
+            fresh,
+            "lighting write"
+        );
         let result = async {
-            feature
-                .set_sw_control(previous.control | SwControlFlags::ALL_CLUSTERS, events)
-                .await
-                .map_err(classify)?;
+            let set = feature.set_sw_control(control, events).await;
+            match &set {
+                Ok(()) => info!(
+                    feature = "0x8071",
+                    function = "set_sw_control",
+                    "lighting write ok"
+                ),
+                Err(error) => warn!(
+                    feature = "0x8071",
+                    function = "set_sw_control",
+                    ?error,
+                    "lighting write failed"
+                ),
+            }
+            set.map_err(classify)?;
             body(fresh).await?;
             scope.check()
         }
@@ -459,25 +504,72 @@ impl RgbEngine {
         let Some(writes) = self.plan(animation) else {
             return Ok(None);
         };
-        self.under_control(index, scope, async |_| {
-            for (cluster, effect, params) in writes {
+        // The claim stops the onboard effect before the first cluster write
+        // lands. On a fresh claim that write can be ignored, the same way the
+        // first per-key frame can, so it is sent again. Control was already
+        // held: one write is enough. The repeat is the same volatile effect.
+        // `POWER_MODES` stays with the firmware.
+        self.under_control(index, scope, async |fresh| {
+            self.write_effects(&writes, scope).await?;
+            if fresh {
+                info!(
+                    feature = "0x8071",
+                    "replaying cluster effects after a fresh claim"
+                );
                 scope.check()?;
-                self.feature
-                    .set_rgb_cluster_effect(
-                        cluster,
-                        effect,
-                        params,
-                        RgbPersistence::VOLATILE,
-                        PowerModeTarget::FullPower,
-                    )
-                    .await
-                    .map_err(classify)?;
-                tokio::time::sleep(FRAME_GAP).await;
+                self.write_effects(&writes, scope).await?;
             }
-            scope.check()
+            Ok(())
         })
         .await
         .map(Some)
+    }
+
+    async fn write_effects(
+        &self,
+        writes: &[(u8, u8, [u8; 10])],
+        scope: &WriteScope<impl Fn() -> bool, impl Fn() -> bool>,
+    ) -> Result<(), WriteError> {
+        for &(cluster, effect, params) in writes {
+            scope.check()?;
+            info!(
+                feature = "0x8071",
+                function = "set_rgb_cluster_effect",
+                cluster,
+                effect,
+                "lighting write"
+            );
+            let result = self
+                .feature
+                .set_rgb_cluster_effect(
+                    cluster,
+                    effect,
+                    params,
+                    RgbPersistence::VOLATILE,
+                    PowerModeTarget::FullPower,
+                )
+                .await;
+            match &result {
+                Ok(()) => info!(
+                    feature = "0x8071",
+                    function = "set_rgb_cluster_effect",
+                    cluster,
+                    effect,
+                    "lighting write ok"
+                ),
+                Err(error) => warn!(
+                    feature = "0x8071",
+                    function = "set_rgb_cluster_effect",
+                    cluster,
+                    effect,
+                    ?error,
+                    "lighting write failed"
+                ),
+            }
+            result.map_err(classify)?;
+            tokio::time::sleep(FRAME_GAP).await;
+        }
+        Ok(())
     }
 
     fn plan(&self, animation: &super::RgbAnimation) -> Option<Vec<(u8, u8, [u8; 10])>> {
