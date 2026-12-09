@@ -1798,3 +1798,196 @@ async fn host_mode_without_a_layout_skips_the_spy() {
         .collect();
     assert_eq!(modes, [2, 1], "host mode on arming, onboard mode on stop");
 }
+
+fn is_liveness_ping(report: &[u8]) -> bool {
+    report.len() >= 7
+        && matches!(report[0], 0x10 | 0x11)
+        && report[2] == 0
+        && report[3] >> 4 == 1
+        && report[6] == 0x5a
+}
+
+/// Arming is a burst of immediate replies. Once that burst stops, later
+/// reports are the session talking to a device that is doing nothing.
+async fn reports_once_arming_settles(
+    handle: &crate::channel::scripted::ScriptedRawHidHandle,
+) -> usize {
+    let mut last = 0;
+    let mut stable = 0;
+    for _ in 0..50 {
+        // The channel's read thread delivers the reply outside the paused
+        // clock. A short real wait lets that reply land, then the session
+        // task is polled. Tokio time stays paused, so the watchdog cannot fire
+        // during arming.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        tokio::task::yield_now().await;
+        let now = handle.written_reports().len();
+        if now > 1 && now == last {
+            stable += 1;
+            if stable == 3 {
+                return now;
+            }
+        } else {
+            stable = 0;
+        }
+        last = now;
+    }
+    panic!(
+        "capture arming did not settle ({last} reports): {:02x?}",
+        handle.written_reports()
+    );
+}
+
+async fn assert_no_reports_for_minutes(
+    handle: &crate::channel::scripted::ScriptedRawHidHandle,
+    minutes: u64,
+) {
+    let settled = reports_once_arming_settles(handle).await;
+    let steps = minutes * 60 / 20;
+    for _ in 0..steps {
+        tokio::time::advance(std::time::Duration::from_secs(20)).await;
+        tokio::task::yield_now().await;
+    }
+    let reports = handle.written_reports();
+    let fresh = &reports[settled..];
+    assert!(
+        fresh.is_empty(),
+        "an idle device received {} report(s): {fresh:02x?}",
+        fresh.len()
+    );
+}
+
+/// The keyboard session arms nothing. It must not start the watchdog, so five
+/// simulated minutes produce no HID++ at all — the old 20 s `00 12 … 5a` ping
+/// included.
+#[tokio::test(start_paused = true)]
+async fn an_idle_session_sends_nothing_while_the_keyboard_rests() {
+    let (raw, handle) = ScriptedRawHidChannel::with_dynamic_responder(|request| {
+        let mut response = vec![0; 20];
+        response[..4].copy_from_slice(&request[..4]);
+        response[0] = 0x11;
+        match (request[2], request[3] >> 4) {
+            (0, 1) => response[4] = 4,
+            (0, 0) => response[4] = 0,
+            _ => {}
+        }
+        Some(response)
+    });
+    let channel = scripted_channel(raw).await;
+    let (sink, _inputs) = mpsc::unbounded_channel();
+    let (shutdown, shutdown_rx) = oneshot::channel();
+    let session = tokio::spawn(async move {
+        let route = DeviceRoute::Bolt {
+            receiver_uid: "AA00".to_owned(),
+            slot: 1,
+        };
+        let registry = ChannelRegistry::default();
+        registry.replace_node(
+            NodeId::from("bolt-node".to_owned()),
+            [route.clone()],
+            channel,
+        );
+        let (_signal, device_io) = crate::device_io_channel();
+        let host = CaptureHost {
+            sink,
+            shutdown: shutdown_rx,
+            channel_slot: Arc::new(std::sync::RwLock::new(None)),
+            registry: &registry,
+            device_io,
+        };
+        run_capture_session(route, CaptureSpec::default(), host).await
+    });
+
+    assert_no_reports_for_minutes(&handle, 5).await;
+    assert!(
+        !session.is_finished(),
+        "the idle session exited during the quiet window"
+    );
+    assert!(
+        !handle
+            .written_reports()
+            .iter()
+            .any(|report| is_liveness_ping(report)),
+        "the idle session emitted a root ping"
+    );
+    shutdown.send(CaptureSessionStop::Shutdown).unwrap();
+    let outcome = session.await.expect("the session task does not panic");
+    assert!(
+        matches!(outcome, Ok(CaptureSessionOutcome::Restored)),
+        "the idle session stops cleanly"
+    );
+}
+
+/// A session that did divert a control still does not ping on a timer. Five
+/// quiet minutes add no reports, so a resting mouse is not poked either.
+#[tokio::test(start_paused = true)]
+async fn a_session_with_controls_does_not_ping_an_idle_device() {
+    const ONBOARD: u8 = 9;
+    let (raw, handle) = ScriptedRawHidChannel::with_dynamic_responder(move |request| {
+        let mut response = vec![0; 20];
+        response[..4].copy_from_slice(&request[..4]);
+        response[0] = 0x11;
+        match (request[2], request[3] >> 4) {
+            (0, 1) => response[4] = 4,
+            (0, 0) => {
+                response[4] = match u16::from_be_bytes([request[4], request[5]]) {
+                    0x8100 => ONBOARD,
+                    _ => 0,
+                };
+            }
+            _ => {}
+        }
+        Some(response)
+    });
+    let channel = scripted_channel(raw).await;
+    let (sink, _inputs) = mpsc::unbounded_channel();
+    let (shutdown, shutdown_rx) = oneshot::channel();
+    let session = tokio::spawn(async move {
+        let route = DeviceRoute::Bolt {
+            receiver_uid: "AA00".to_owned(),
+            slot: 2,
+        };
+        let registry = ChannelRegistry::default();
+        registry.replace_node(
+            NodeId::from("bolt-node".to_owned()),
+            [route.clone()],
+            channel,
+        );
+        let (_signal, device_io) = crate::device_io_channel();
+        let spec = CaptureSpec {
+            onboard: Some(OnboardTarget::Host(HostMode {
+                slots: Vec::new(),
+                report_rate: None,
+            })),
+            ..CaptureSpec::default()
+        };
+        let host = CaptureHost {
+            sink,
+            shutdown: shutdown_rx,
+            channel_slot: Arc::new(std::sync::RwLock::new(None)),
+            registry: &registry,
+            device_io,
+        };
+        run_capture_session(route, spec, host).await
+    });
+
+    assert_no_reports_for_minutes(&handle, 5).await;
+    assert!(
+        !session.is_finished(),
+        "the watched session exited during the quiet window"
+    );
+    assert!(
+        handle
+            .written_reports()
+            .iter()
+            .any(|report| { report.len() > 3 && report[2] == ONBOARD && report[3] >> 4 == 1 }),
+        "host mode was not armed, so this did not exercise a watched session: {:02x?}",
+        handle.written_reports()
+    );
+    shutdown.send(CaptureSessionStop::Shutdown).unwrap();
+    let outcome = session.await.expect("the session task does not panic");
+    assert!(
+        matches!(outcome, Ok(CaptureSessionOutcome::Restored)),
+        "the watched session stops cleanly"
+    );
+}

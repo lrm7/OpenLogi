@@ -699,9 +699,9 @@ async fn disconnected_direct_channel_replays_last_good_then_opens_a_replacement(
         .expect("the initial probe cassette is consumed");
 }
 
-/// Capture's liveness ping can find a direct channel dead while inventory
-/// still publishes it and would need two failed probes, each up to its whole
-/// timeout, to notice (#2020). A report retires it on the very next pass.
+/// A dead-channel report retires a direct channel inventory still publishes.
+/// Inventory would otherwise need two failed probes, each up to its whole
+/// timeout, to notice (#2020). The report retires it on the very next pass.
 #[tokio::test]
 async fn a_direct_channel_capture_reports_dead_retires_on_the_next_pass() {
     let fixture = direct_fixture(OpenOutcome::Hidpp, 1);
