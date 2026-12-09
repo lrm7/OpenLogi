@@ -919,3 +919,106 @@ async fn a_missing_effect_falls_back_to_the_solid_colour() {
     assert_eq!(&effects[0].2[..3], &[0x11, 0x22, 0x33]);
     assert_eq!(effects[0].3, 1);
 }
+
+fn looks_up_rgb(report: &[u8]) -> bool {
+    report.len() >= 6 && report[2] == 0 && report[3] >> 4 == 0 && report[4..6] == [0x80, 0x71]
+}
+
+fn is_cluster_info(report: &[u8]) -> bool {
+    report.len() >= 4 && report[2] == 8 && report[3] >> 4 == 0
+}
+
+#[tokio::test]
+async fn cached_index_claims_before_the_cluster_walk() {
+    let (shared, handle) = device(response).await;
+    write()
+        .resume_at_index(&shared, 8, || false, || true)
+        .await
+        .expect("cached index");
+    let reports = handle.written_reports();
+    assert!(
+        reports.iter().all(|report| !looks_up_rgb(report)),
+        "the cached index is not resolved again"
+    );
+    let claim_at = reports
+        .iter()
+        .position(|report| is_control(report, CLAIM))
+        .expect("claim");
+    let info_at = reports
+        .iter()
+        .position(|report| is_cluster_info(report))
+        .expect("cluster info");
+    assert!(claim_at < info_at, "the claim precedes the cluster walk");
+    assert_eq!(control_writes(&reports), [CLAIM.as_slice()]);
+    assert!(reports.iter().any(|report| is_effect(report)));
+    assert!(
+        reports
+            .iter()
+            .filter(|report| is_effect(report))
+            .all(|report| report[16] == 1),
+        "volatile effects only"
+    );
+    assert!(
+        reports
+            .iter()
+            .all(|report| !(report[2] == 8 && matches!(report[3] >> 4, 7 | 8))),
+        "no power-config or power-mode write"
+    );
+}
+
+#[tokio::test]
+async fn an_invalid_cached_index_does_not_claim() {
+    let (shared, handle) = device(|request| Some(feature_error(request, 6))).await;
+    let error = write()
+        .resume_at_index(&shared, 8, || false, || true)
+        .await
+        .expect_err("invalid index");
+    assert_eq!(
+        error,
+        WriteError::HidppFeature {
+            operation: HidppOperation::Lighting,
+            feature_hex: 0x8071,
+            kind: HidppFeatureErrorKind::InvalidFeatureIndex,
+        }
+    );
+    assert!(control_writes(&handle.written_reports()).is_empty());
+}
+
+fn fail_write(_: &[u8]) -> bool {
+    true
+}
+
+fn no_reply(_: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+#[tokio::test]
+async fn a_broken_pipe_does_not_claim_or_retry() {
+    let (raw, handle) = ScriptedRawHidChannel::with_failing_writes(no_reply, fail_write);
+    let channel = scripted_channel(raw).await;
+    let shared = SharedChannel::new(
+        channel,
+        DeviceRoute::Unifying {
+            receiver_uid: "rgb-test".into(),
+            slot: 3,
+        },
+    );
+    let error = write()
+        .resume_at_index(&shared, 8, || false, || true)
+        .await
+        .expect_err("broken pipe");
+    match error {
+        WriteError::Hidpp(text) => assert!(text.contains("BrokenPipe"), "{text}"),
+        other => panic!("expected a transport failure, got {other:?}"),
+    }
+    assert!(control_writes(&handle.written_reports()).is_empty());
+    assert_eq!(
+        handle
+            .written_reports()
+            .iter()
+            .filter(|report| report[2] == 8 && report[3] >> 4 == 5)
+            .count(),
+        1,
+        "one read, no retry"
+    );
+}

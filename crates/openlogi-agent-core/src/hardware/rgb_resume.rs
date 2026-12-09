@@ -1,0 +1,419 @@
+//! Repaint a keyboard the session already drives, as soon as its receiver
+//! says the link is up, without waiting for the arrival trigger and the
+//! feature walk.
+//!
+//! The full reconciliation still runs. When this path has claimed and painted
+//! the same lighting, that reconciliation does not claim again. A broken
+//! pipe, a timeout, or an index the device rejects leaves no stamp that would
+//! suppress the reconciliation's own paint.
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+
+use openlogi_core::config::Lighting;
+use openlogi_hid::inventory::events::RgbLinkNotice;
+use openlogi_hid::write::{HostLighting, LightingMethod, LightingWrite, host_lighting};
+use openlogi_hid::{DeviceRoute, SharedChannel};
+use tracing::debug;
+
+use super::rgb_control::{self, SESSION};
+use super::rgb_wake;
+use super::{DeviceAccess, set_lighting_in_background};
+
+struct Known {
+    route: DeviceRoute,
+    wpid: u16,
+}
+
+struct Products {
+    by_route: HashMap<String, Known>,
+}
+
+impl Products {
+    fn note(&mut self, route: &DeviceRoute, wpid: u16) {
+        self.by_route.insert(
+            route.to_string(),
+            Known {
+                route: route.clone(),
+                wpid,
+            },
+        );
+    }
+}
+
+static PRODUCTS: LazyLock<Mutex<Products>> = LazyLock::new(|| {
+    Mutex::new(Products {
+        by_route: HashMap::new(),
+    })
+});
+
+static ACCESS: LazyLock<Mutex<Option<DeviceAccess>>> = LazyLock::new(|| Mutex::new(None));
+
+enum Phase {
+    Running,
+    Done,
+    Failed,
+}
+
+struct Stamp {
+    generation: u64,
+    lighting: Lighting,
+    phase: Phase,
+    /// The reconciliation that follows this resume has not decided yet.
+    pending_reconcile: bool,
+    /// That reconciliation already skipped its paint.
+    skipped: bool,
+}
+
+struct Stamps {
+    next: u64,
+    by_route: HashMap<String, Stamp>,
+}
+
+static STAMPS: LazyLock<Mutex<Stamps>> = LazyLock::new(|| {
+    Mutex::new(Stamps {
+        next: 1,
+        by_route: HashMap::new(),
+    })
+});
+
+fn products() -> MutexGuard<'static, Products> {
+    PRODUCTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn access() -> MutexGuard<'static, Option<DeviceAccess>> {
+    ACCESS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn stamps() -> MutexGuard<'static, Stamps> {
+    STAMPS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn route_key(route: &DeviceRoute) -> String {
+    route.to_string()
+}
+
+fn slot_of(route: &DeviceRoute) -> Option<u8> {
+    match route {
+        DeviceRoute::Bolt { slot, .. } | DeviceRoute::Unifying { slot, .. } => Some(*slot),
+        DeviceRoute::Direct { .. } | DeviceRoute::RawHid { .. } => None,
+    }
+}
+
+/// Remember `wpid` for `route` so a later connection notice can be the same
+/// device. A snapshot is what reports it.
+pub(crate) fn note_product(route: &DeviceRoute, wpid: u16) {
+    products().note(route, wpid);
+}
+
+/// Keep the access a resume uses to find the receiver channel and, if it
+/// fails after the reconciliation already skipped, to paint the ordinary way.
+pub(crate) fn install(installed: DeviceAccess) {
+    *access() = Some(installed);
+}
+
+struct Choice {
+    route: DeviceRoute,
+    feature_index: u8,
+    lighting: Lighting,
+}
+
+/// The known keyboard `link` names, when this session already has its
+/// `0x8071` index and a host effect to put back.
+fn select(
+    link_slot: u8,
+    link_wpid: u16,
+    known: &[(DeviceRoute, u16)],
+    feature_index: impl Fn(&DeviceRoute) -> Option<u8>,
+    same_channel: impl Fn(&DeviceRoute) -> bool,
+    lighting_of: impl Fn(&DeviceRoute) -> Option<Lighting>,
+) -> Option<(DeviceRoute, u8, Lighting)> {
+    for (route, wpid) in known {
+        if *wpid != link_wpid || slot_of(route) != Some(link_slot) {
+            continue;
+        }
+        if !same_channel(route) {
+            continue;
+        }
+        let Some(feature_index) = feature_index(route) else {
+            continue;
+        };
+        let Some(lighting) = lighting_of(route) else {
+            continue;
+        };
+        if matches!(host_lighting(&lighting), HostLighting::HandBack) {
+            continue;
+        }
+        return Some((route.clone(), feature_index, lighting));
+    }
+    None
+}
+
+fn choose(link: &RgbLinkNotice, installed: &DeviceAccess) -> Option<Choice> {
+    let known: Vec<(DeviceRoute, u16)> = products()
+        .by_route
+        .values()
+        .map(|known| (known.route.clone(), known.wpid))
+        .collect();
+    let (route, feature_index, lighting) = select(
+        link.slot,
+        link.wpid,
+        &known,
+        rgb_control::cached_feature_index,
+        |route| {
+            installed
+                .registry
+                .lookup(route)
+                .is_some_and(|channel| channel.same_connection(&link.channel))
+        },
+        rgb_wake::latest,
+    )?;
+    Some(Choice {
+        route,
+        feature_index,
+        lighting,
+    })
+}
+
+fn begin_stamp(route: &DeviceRoute, lighting: Lighting) -> u64 {
+    let mut table = stamps();
+    let generation = table.next;
+    table.next = table.next.wrapping_add(1);
+    table.by_route.insert(
+        route_key(route),
+        Stamp {
+            generation,
+            lighting,
+            phase: Phase::Running,
+            pending_reconcile: true,
+            skipped: false,
+        },
+    );
+    generation
+}
+
+/// Whether the reconciliation should not paint `lighting` on `route`.
+///
+/// A resume that is still running, or that finished this lighting and has
+/// not yet been asked, owns the paint. A failed resume does not. The skip is
+/// consumed, so a later wake still paints.
+pub(crate) fn covers(route: &DeviceRoute, lighting: &Lighting) -> bool {
+    let mut table = stamps();
+    let Some(stamp) = table.by_route.get_mut(&route_key(route)) else {
+        return false;
+    };
+    if &stamp.lighting != lighting {
+        return false;
+    }
+    match stamp.phase {
+        Phase::Failed => false,
+        Phase::Running => {
+            stamp.skipped = true;
+            stamp.pending_reconcile = false;
+            true
+        }
+        Phase::Done => {
+            if stamp.pending_reconcile {
+                stamp.pending_reconcile = false;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Record the resume's outcome. `true` when the reconciliation already
+/// skipped and this resume failed, so the caller paints the ordinary way.
+fn finish_stamp(route: &DeviceRoute, generation: u64, ok: bool) -> bool {
+    let mut table = stamps();
+    let Some(stamp) = table.by_route.get_mut(&route_key(route)) else {
+        return false;
+    };
+    if stamp.generation != generation {
+        return false;
+    }
+    let skipped = stamp.skipped;
+    stamp.phase = if ok { Phase::Done } else { Phase::Failed };
+    !ok && skipped
+}
+
+fn lighting_write(lighting: &Lighting) -> Option<LightingWrite> {
+    Some(match host_lighting(lighting) {
+        HostLighting::HandBack => return None,
+        HostLighting::Paint(color) => LightingWrite {
+            method: LightingMethod::Auto,
+            color,
+            animation: None,
+        },
+        HostLighting::Animate(animation) => LightingWrite {
+            method: LightingMethod::Auto,
+            color: animation.primary.color,
+            animation: Some(animation),
+        },
+    })
+}
+
+async fn drive(access: &DeviceAccess, choice: &Choice, channel: &SharedChannel) -> bool {
+    let Some(turn) = SESSION.begin(&choice.route) else {
+        return false;
+    };
+    let Some(write) = lighting_write(&choice.lighting) else {
+        return false;
+    };
+    let device_io = access.device_io.clone();
+    let registry = access.registry.clone();
+    let current = channel.clone();
+    let available = move || device_io.allows_io() && registry.is_current(&current);
+    if !available() {
+        return false;
+    }
+    rgb_wake::stop_for_replace(&choice.route).await;
+    let _guard = access.receiver_access.acquire_for_io().await;
+    if !available() {
+        return false;
+    }
+    let lease = match write
+        .resume_at_index(channel, choice.feature_index, || false, &available)
+        .await
+    {
+        Ok(Some(lease)) => lease,
+        Ok(None) => return false,
+        Err(error) => {
+            debug!(?error, "rgb resume skipped");
+            return false;
+        }
+    };
+    let previous = lease.previous();
+    let feature_index = lease.feature_index();
+    let current_turn = turn.is_current();
+    turn.record(&choice.route, channel.downgrade(), lease);
+    if current_turn {
+        rgb_wake::arm(&choice.route, channel, feature_index, previous);
+    }
+    true
+}
+
+/// Resume control of the keyboard `link` names, when this session already
+/// knows it. Returns immediately. A miss does nothing: the reconciliation
+/// paints as it does today.
+pub(crate) fn on_link(link: &RgbLinkNotice) {
+    let Some(installed) = access().as_ref().cloned() else {
+        return;
+    };
+    let Some(choice) = choose(link, &installed) else {
+        return;
+    };
+    let Some(channel) = installed.registry.lookup(&choice.route) else {
+        return;
+    };
+    if !channel.same_connection(&link.channel) {
+        return;
+    }
+    let generation = begin_stamp(&choice.route, choice.lighting.clone());
+    debug!(
+        slot = link.slot,
+        wpid = format_args!("{:04x}", link.wpid),
+        feature_index = choice.feature_index,
+        "rgb resume"
+    );
+    let route = choice.route.clone();
+    let lighting = choice.lighting.clone();
+    tokio::spawn(async move {
+        let ok = drive(&installed, &choice, &channel).await;
+        if finish_stamp(&route, generation, ok) {
+            set_lighting_in_background(installed.op(&route), &lighting);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(slot: u8) -> DeviceRoute {
+        DeviceRoute::Unifying {
+            receiver_uid: format!("resume-{slot}"),
+            slot,
+        }
+    }
+
+    fn lit() -> Lighting {
+        Lighting::default()
+    }
+
+    #[test]
+    fn an_online_known_slot_is_resumed_and_a_mismatch_is_not() {
+        let keyboard = route(1);
+        let known = [(keyboard.clone(), 0x40b6_u16)];
+        let index = |route: &DeviceRoute| (route == &keyboard).then_some(9);
+        let same = |route: &DeviceRoute| route == &keyboard;
+        let lighting = |route: &DeviceRoute| (route == &keyboard).then(lit);
+        let resumed = select(1, 0x40b6, &known, index, same, lighting);
+        assert_eq!(resumed.map(|(_, index, _)| index), Some(9));
+
+        assert!(select(1, 0x40b7, &known, index, same, lighting).is_none());
+        assert!(select(2, 0x40b6, &known, index, same, lighting).is_none());
+        assert!(select(1, 0x40b6, &known, |_| None, same, lighting).is_none());
+        assert!(select(1, 0x40b6, &known, index, |_| false, lighting).is_none());
+        let off = |_: &DeviceRoute| {
+            Some(Lighting {
+                enabled: false,
+                ..lit()
+            })
+        };
+        assert!(select(1, 0x40b6, &known, index, same, off).is_none());
+    }
+
+    #[test]
+    fn a_successful_resume_covers_one_reconcile_paint() {
+        let route = route(3);
+        let lighting = lit();
+        let generation = begin_stamp(&route, lighting.clone());
+        assert!(!finish_stamp(&route, generation, true));
+        assert!(covers(&route, &lighting), "the following reconcile skips");
+        assert!(!covers(&route, &lighting), "a later wake still paints");
+    }
+
+    #[test]
+    fn a_resume_still_running_covers_the_reconcile_that_arrives_first() {
+        let route = route(7);
+        let lighting = lit();
+        let generation = begin_stamp(&route, lighting.clone());
+        assert!(covers(&route, &lighting));
+        assert!(
+            !finish_stamp(&route, generation, true),
+            "success after the skip does not paint again"
+        );
+    }
+
+    #[test]
+    fn a_failed_resume_does_not_cover_the_reconcile_paint() {
+        let route = route(4);
+        let lighting = lit();
+        let generation = begin_stamp(&route, lighting.clone());
+        assert!(!finish_stamp(&route, generation, false));
+        assert!(!covers(&route, &lighting));
+    }
+
+    #[test]
+    fn a_resume_already_skipped_by_reconcile_paints_when_it_fails() {
+        let route = route(5);
+        let lighting = lit();
+        let generation = begin_stamp(&route, lighting.clone());
+        assert!(covers(&route, &lighting));
+        assert!(finish_stamp(&route, generation, false));
+    }
+
+    #[test]
+    fn a_resume_of_different_lighting_does_not_cover() {
+        let route = route(6);
+        let lighting = lit();
+        let _generation = begin_stamp(&route, lighting);
+        let other = Lighting {
+            brightness: 40,
+            ..lit()
+        };
+        assert!(!covers(&route, &other));
+    }
+}

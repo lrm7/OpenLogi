@@ -53,7 +53,7 @@ fn key(route: &DeviceRoute) -> String {
 }
 
 /// Remember the lighting the user asked for. Does not start a listener.
-pub(super) fn remember(route: &DeviceRoute, lighting: Lighting) {
+pub(crate) fn remember(route: &DeviceRoute, lighting: Lighting) {
     let mut slots = slots();
     if let Some(slot) = slots.get(&key(route)) {
         slot.lighting.send_replace(lighting);
@@ -72,7 +72,7 @@ pub(super) fn remember(route: &DeviceRoute, lighting: Lighting) {
 }
 
 /// The lighting last requested for `route`.
-pub(super) fn latest(route: &DeviceRoute) -> Option<Lighting> {
+pub(crate) fn latest(route: &DeviceRoute) -> Option<Lighting> {
     slots()
         .get(&key(route))
         .map(|slot| slot.lighting.borrow().clone())
@@ -80,7 +80,7 @@ pub(super) fn latest(route: &DeviceRoute) -> Option<Lighting> {
 
 /// Stop the listener so a new claim can proceed. If the lights were off,
 /// turn them on. Does not write the previous software-control flags.
-pub(super) async fn stop_for_replace(route: &DeviceRoute) {
+pub(crate) async fn stop_for_replace(route: &DeviceRoute) {
     wait(Some(route), StopKind::Replace).await;
 }
 
@@ -130,7 +130,7 @@ async fn wait(route: Option<&DeviceRoute>, kind: StopKind) {
 
 /// Listen on `channel` for idle and activity notices. The caller stops any
 /// previous listener first.
-pub(super) fn arm(
+pub(crate) fn arm(
     route: &DeviceRoute,
     channel: &SharedChannel,
     feature_index: u8,

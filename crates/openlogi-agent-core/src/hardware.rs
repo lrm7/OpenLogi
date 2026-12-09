@@ -44,6 +44,7 @@ mod context;
 mod disable_keys;
 mod light;
 mod rgb_control;
+pub(crate) mod rgb_resume;
 mod rgb_wake;
 mod write_order;
 

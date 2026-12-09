@@ -15,6 +15,15 @@ use tracing::warn;
 pub(crate) static SESSION: LazyLock<Leases<WeakSharedChannel, RgbControlLease>> =
     LazyLock::new(Leases::default);
 
+/// The `0x8071` index of the lease this session holds for `route`.
+pub(crate) fn cached_feature_index(route: &DeviceRoute) -> Option<u8> {
+    SESSION
+        .lock()
+        .held
+        .get(&route.to_string())
+        .map(|held| held.lease.feature_index())
+}
+
 /// Leases keyed by route, each bound to the connection `B` it was taken
 /// through, and the gate that lets the exit wait for writes still running.
 pub(crate) struct Leases<B, L> {

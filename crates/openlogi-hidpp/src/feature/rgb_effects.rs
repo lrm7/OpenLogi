@@ -34,7 +34,10 @@ pub use types::{
     SlotInfoType, SwControlFlags, encode_cluster_effect,
 };
 
+use std::time::Duration;
+
 use self::types::{ALL_CLUSTERS, ALL_EFFECTS, GetOrSet, be16};
+use crate::channel::SEND_RESPONSE_TIMEOUT;
 use crate::{
     feature::{EventSource, FeatureEndpoint},
     protocol::v20::{self, Hidpp20Error},
@@ -260,9 +263,21 @@ impl RgbEffectsFeature {
 
     /// Retrieves the software-control and event-notification flags.
     pub async fn get_sw_control(&self) -> Result<RgbSwControl, Hidpp20Error> {
+        self.get_sw_control_within(SEND_RESPONSE_TIMEOUT).await
+    }
+
+    /// [`Self::get_sw_control`] bounded by `timeout`.
+    ///
+    /// One read. A caller that is about to give up uses this so a silent
+    /// device does not keep the request header for the channel's default
+    /// budget.
+    pub async fn get_sw_control_within(
+        &self,
+        timeout: Duration,
+    ) -> Result<RgbSwControl, Hidpp20Error> {
         let payload = self
             .endpoint
-            .call(5, [GetOrSet::Get.into(), 0, 0])
+            .call_within(5, [GetOrSet::Get.into(), 0, 0], timeout)
             .await?
             .extend_payload();
         Ok(RgbSwControl {

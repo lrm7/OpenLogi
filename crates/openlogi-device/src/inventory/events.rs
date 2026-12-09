@@ -20,12 +20,17 @@
 //! compared with the device's last lock state, and each key that changed goes
 //! to the on-screen indicator ([`EventReceiver::take_lock_keys`]).
 //!
+//! A receiver slot that comes online also publishes [`RgbLinkNotice`] on its
+//! own queue. A host that already knows that device can repaint before the
+//! reconciliation this notification still requests. Offline slots and the
+//! arrival trigger's own rebroadcasts are not published there.
+//!
 //! [`PairedDevice::settings_revision`]: openlogi_core::device::PairedDevice::settings_revision
 
 mod lock_keys;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 use hidpp::channel::{HidppChannel, HidppMessage, MessageListenerGuard};
 use hidpp::feature::CreatableFeature;
@@ -224,6 +229,25 @@ impl LockKeyUpdate {
 /// them, so only a stalled indicator fills it.
 const LOCK_KEY_QUEUE: usize = 8;
 
+/// How many online-slot notices wait for the lighting resume. A burst past
+/// this is dropped; the reconciliation still paints.
+const RGB_LINK_QUEUE: usize = 8;
+
+/// A paired slot whose link just came up, on the channel that reported it.
+///
+/// `slot` is the receiver's device index. `wpid` is the wireless product id
+/// from the connection notice. The weak channel does not keep the connection
+/// open.
+#[derive(Clone, Debug)]
+pub struct RgbLinkNotice {
+    /// The receiver channel the notice arrived on.
+    pub channel: Weak<HidppChannel>,
+    /// Pairing slot, which is the HID++ device index on that receiver.
+    pub slot: u8,
+    /// Wireless product id reported with the connection.
+    pub wpid: u16,
+}
+
 /// The sending half of the HID++ notification channels.
 ///
 /// Clones are installed only on inventory-owned channels. Reconciliation
@@ -238,6 +262,7 @@ pub struct EventNotifier {
     sender: mpsc::Sender<HidppEventSource>,
     backlight: watch::Sender<Option<BacklightUpdate>>,
     lock_keys: mpsc::Sender<LockKeyUpdate>,
+    rgb_links: mpsc::Sender<RgbLinkNotice>,
     #[cfg(test)]
     observation: Option<Arc<EventObservation>>,
 }
@@ -271,6 +296,12 @@ impl EventNotifier {
             debug!(?update, "lock-key update dropped: indicator not reading");
         }
     }
+
+    fn notify_rgb_link(&self, notice: RgbLinkNotice) {
+        if self.rgb_links.try_send(notice).is_err() {
+            debug!("rgb link dropped: resume not reading");
+        }
+    }
 }
 
 /// The receiving half of the reconciliation-request queue, the latest
@@ -279,6 +310,7 @@ pub struct EventReceiver {
     lifecycle: mpsc::Receiver<HidppEventSource>,
     backlight: watch::Receiver<Option<BacklightUpdate>>,
     lock_keys: Option<mpsc::Receiver<LockKeyUpdate>>,
+    rgb_links: Option<mpsc::Receiver<RgbLinkNotice>>,
 }
 
 impl EventReceiver {
@@ -308,6 +340,12 @@ impl EventReceiver {
     pub fn take_lock_keys(&mut self) -> Option<mpsc::Receiver<LockKeyUpdate>> {
         self.lock_keys.take()
     }
+
+    /// Take the online-slot notices. A second call gets a queue nothing sends
+    /// on, so a reader that already holds them is the only one.
+    pub fn take_rgb_links(&mut self) -> mpsc::Receiver<RgbLinkNotice> {
+        self.rgb_links.take().unwrap_or_else(|| mpsc::channel(1).1)
+    }
 }
 
 /// Build the reconciliation, backlight and lock-key channels used by an
@@ -317,11 +355,13 @@ pub fn event_channel() -> (EventNotifier, EventReceiver) {
     let (sender, receiver) = mpsc::channel(1);
     let (backlight, backlight_receiver) = watch::channel(None);
     let (lock_keys, lock_key_receiver) = mpsc::channel(LOCK_KEY_QUEUE);
+    let (rgb_links, rgb_link_receiver) = mpsc::channel(RGB_LINK_QUEUE);
     (
         EventNotifier {
             sender,
             backlight,
             lock_keys,
+            rgb_links,
             #[cfg(test)]
             observation: None,
         },
@@ -329,6 +369,7 @@ pub fn event_channel() -> (EventNotifier, EventReceiver) {
             lifecycle: receiver,
             backlight: backlight_receiver,
             lock_keys: Some(lock_key_receiver),
+            rgb_links: Some(rgb_link_receiver),
         },
     )
 }
@@ -364,6 +405,7 @@ pub(crate) fn observed_event_channel() -> (EventNotifier, EventReceiver, EventOb
     let (sender, receiver) = mpsc::channel(1);
     let (backlight, backlight_receiver) = watch::channel(None);
     let (lock_keys, lock_key_receiver) = mpsc::channel(LOCK_KEY_QUEUE);
+    let (rgb_links, rgb_link_receiver) = mpsc::channel(RGB_LINK_QUEUE);
     let observation = Arc::new(EventObservation {
         count: AtomicUsize::new(0),
         changed: Notify::new(),
@@ -373,12 +415,14 @@ pub(crate) fn observed_event_channel() -> (EventNotifier, EventReceiver, EventOb
             sender,
             backlight,
             lock_keys,
+            rgb_links,
             observation: Some(Arc::clone(&observation)),
         },
         EventReceiver {
             lifecycle: receiver,
             backlight: backlight_receiver,
             lock_keys: Some(lock_key_receiver),
+            rgb_links: Some(rgb_link_receiver),
         },
         EventObserver { observation },
     )
@@ -557,9 +601,41 @@ struct LockKeyRead {
 
 struct SubscriptionState {
     protocol: Option<ReceiverProtocol>,
+    channel: Weak<HidppChannel>,
     devices: RwLock<Vec<DeviceEvents>>,
     receiver_snapshot_depth: AtomicUsize,
     notifier: EventNotifier,
+}
+
+/// The slot a receiver connection notice names, when `raw` is one.
+struct SlotLink {
+    index: u8,
+    online: bool,
+    wpid: u16,
+}
+
+fn slot_link(protocol: Option<ReceiverProtocol>, raw: HidppMessage) -> Option<SlotLink> {
+    let message = v10::Message::from(raw);
+    let (index, online, wpid) = match protocol {
+        Some(ReceiverProtocol::Bolt) => match bolt::decode_notification(&message) {
+            Some(bolt::Event::DeviceConnection(connection)) => {
+                (connection.index, connection.online, connection.wpid)
+            }
+            _ => return None,
+        },
+        Some(ReceiverProtocol::Unifying) => match unifying::decode_notification(&message) {
+            Some(unifying::Event::DeviceConnection(connection)) => {
+                (connection.index, connection.online, connection.wpid)
+            }
+            _ => return None,
+        },
+        None => return None,
+    };
+    Some(SlotLink {
+        index,
+        online,
+        wpid,
+    })
 }
 
 impl SubscriptionState {
@@ -581,27 +657,21 @@ impl SubscriptionState {
             return None;
         }
 
-        let receiver_connection = match self.protocol {
-            Some(ReceiverProtocol::Bolt) => matches!(
-                bolt::decode_notification(&v10::Message::from(raw)),
-                Some(bolt::Event::DeviceConnection(_))
-            ),
-            Some(ReceiverProtocol::Unifying) => matches!(
-                unifying::decode_notification(&v10::Message::from(raw)),
-                Some(unifying::Event::DeviceConnection(_))
-            ),
-            None => false,
-        };
-        if receiver_connection {
+        if let Some(link) = slot_link(self.protocol, raw) {
             if self.receiver_snapshot_depth.load(Ordering::Acquire) != 0 {
                 return None;
             }
             // The slot connected or dropped between scans, which may never
-            // see it offline.
-            self.update_lock_keys(
-                v10::Message::from(raw).header().device_index,
-                LockKeyState::forget,
-            );
+            // see it offline. Only a live link is worth a paint ahead of the
+            // probe: an offline slot stays dark until a key brings it up.
+            self.update_lock_keys(link.index, LockKeyState::forget);
+            if link.online {
+                self.notifier.notify_rgb_link(RgbLinkNotice {
+                    channel: self.channel.clone(),
+                    slot: link.index,
+                    wpid: link.wpid,
+                });
+            }
             return Some(HidppEventSource::ReceiverConnection);
         }
 
@@ -831,6 +901,7 @@ impl ChannelEventSubscriptions {
     ) -> Self {
         let state = Arc::new(SubscriptionState {
             protocol,
+            channel: Arc::downgrade(channel),
             devices: RwLock::new(Vec::new()),
             receiver_snapshot_depth: AtomicUsize::new(0),
             notifier,
@@ -878,6 +949,7 @@ mod tests {
         let (notifier, _receiver) = event_channel();
         Arc::new(SubscriptionState {
             protocol,
+            channel: Weak::new(),
             devices: RwLock::new(Vec::new()),
             receiver_snapshot_depth: AtomicUsize::new(0),
             notifier,
@@ -925,6 +997,73 @@ mod tests {
         );
         state.receiver_snapshot_depth.store(1, Ordering::Release);
         assert_eq!(state.decode(raw, false), None);
+    }
+
+    fn connection(device_index: u8, info: u8) -> HidppMessage {
+        v10::Message::Short(
+            v10::MessageHeader {
+                device_index,
+                sub_id: 0x41,
+            },
+            [0, info, 0x34, 0x12],
+        )
+        .into()
+    }
+
+    #[test]
+    fn an_online_slot_is_queued_for_an_immediate_repaint() {
+        let (notifier, mut receiver) = event_channel();
+        let state = Arc::new(SubscriptionState {
+            protocol: Some(ReceiverProtocol::Unifying),
+            channel: Weak::new(),
+            devices: RwLock::new(Vec::new()),
+            receiver_snapshot_depth: AtomicUsize::new(0),
+            notifier,
+        });
+        assert_eq!(
+            state.decode(connection(2, 0x02), false),
+            Some(HidppEventSource::ReceiverConnection)
+        );
+        let mut links = receiver.take_rgb_links();
+        let notice = links.try_recv().expect("online slot");
+        assert_eq!(notice.slot, 2);
+        assert_eq!(notice.wpid, 0x1234);
+    }
+
+    #[test]
+    fn an_offline_slot_is_not_queued_for_an_immediate_repaint() {
+        let (notifier, mut receiver) = event_channel();
+        let state = Arc::new(SubscriptionState {
+            protocol: Some(ReceiverProtocol::Unifying),
+            channel: Weak::new(),
+            devices: RwLock::new(Vec::new()),
+            receiver_snapshot_depth: AtomicUsize::new(0),
+            notifier,
+        });
+        // Bit 6 set: the slot is reported, the link is down.
+        assert_eq!(
+            state.decode(connection(2, 0x42), false),
+            Some(HidppEventSource::ReceiverConnection)
+        );
+        let mut links = receiver.take_rgb_links();
+        links.try_recv().expect_err("offline slot is not a resume");
+    }
+
+    #[test]
+    fn a_receiver_snapshot_does_not_queue_an_immediate_repaint() {
+        let (notifier, mut receiver) = event_channel();
+        let state = Arc::new(SubscriptionState {
+            protocol: Some(ReceiverProtocol::Unifying),
+            channel: Weak::new(),
+            devices: RwLock::new(Vec::new()),
+            receiver_snapshot_depth: AtomicUsize::new(1),
+            notifier,
+        });
+        assert_eq!(state.decode(connection(2, 0x02), false), None);
+        let mut links = receiver.take_rgb_links();
+        links
+            .try_recv()
+            .expect_err("a snapshot rebroadcast is not a resume");
     }
 
     #[test]
@@ -1510,6 +1649,7 @@ mod tests {
         let (notifier, receiver) = event_channel();
         let state = Arc::new(SubscriptionState {
             protocol: Some(ReceiverProtocol::Bolt),
+            channel: Weak::new(),
             devices: RwLock::new(Vec::new()),
             receiver_snapshot_depth: AtomicUsize::new(0),
             notifier,
@@ -1588,6 +1728,7 @@ mod tests {
         let (notifier, mut receiver) = event_channel();
         let state = Arc::new(SubscriptionState {
             protocol: Some(ReceiverProtocol::Bolt),
+            channel: Weak::new(),
             devices: RwLock::new(Vec::new()),
             receiver_snapshot_depth: AtomicUsize::new(0),
             notifier,

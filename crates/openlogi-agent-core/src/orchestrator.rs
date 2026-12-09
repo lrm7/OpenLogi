@@ -932,6 +932,7 @@ impl Orchestrator {
             inventory_refresh: Arc::new(RwLock::new(None)),
             reaching: None,
         };
+        crate::hardware::rgb_resume::install(shared.device_access());
         let orch = Self {
             config,
             devices: Vec::new(),
@@ -1671,6 +1672,15 @@ impl Orchestrator {
         };
         self.publish_inventory();
         let devices = build_devices(&self.config, inventories, standalone);
+        for inventory in inventories {
+            for paired in &inventory.paired {
+                if let Some(wpid) = paired.wpid
+                    && let Some(route) = DeviceRoute::for_slot(inventory, paired.slot)
+                {
+                    crate::hardware::rgb_resume::note_product(&route, wpid);
+                }
+            }
+        }
         // Retire departing routes before forgetting them. Offline routes that
         // remain in inventory still observe config changes without doing I/O.
         for old in &self.devices {
@@ -1995,7 +2005,9 @@ impl Orchestrator {
                 info!(resolved = %key, reason, "lighting config");
             }
         }
-        if let LightingConfigMatch::Matched { lighting, .. } = lighting {
+        if let LightingConfigMatch::Matched { lighting, .. } = lighting
+            && !crate::hardware::rgb_resume::covers(route, lighting)
+        {
             crate::hardware::set_lighting_in_background(self.shared.device(route), lighting);
         }
     }

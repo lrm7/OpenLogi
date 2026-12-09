@@ -3,9 +3,11 @@
 //! the hand-back a long-lived host owes on exit and when lighting is turned off.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use hidpp::channel::{ChannelError, HidppChannel};
 use hidpp::device::Device;
+use hidpp::feature::CreatableFeature;
 use hidpp::feature::rgb_effects::{
     CLUSTER_EFFECT_PARAM_COUNT, ClusterEffectParams, EFFECT_ID_BREATHING, EFFECT_ID_CYCLE,
     EFFECT_ID_DISABLED, EFFECT_ID_FIXED, EFFECT_ID_RIPPLE, EFFECT_ID_WAVE, EventsNotificationFlags,
@@ -18,11 +20,17 @@ use openlogi_core::config::LightingEffect;
 use tracing::{debug, info, warn};
 
 use super::{
-    FRAME_GAP, HidppOperation, WriteError, WriteScope, classify_hidpp_error, open_feature,
+    FRAME_GAP, HidppOperation, LightingWrite, WriteError, WriteScope, classify_hidpp_error,
+    open_feature,
 };
 use crate::write::unit_id::unit_id;
 
 pub(super) const FEATURE: u16 = 0x8071;
+
+/// How long the cached-index read waits. One attempt: a device that just
+/// came online answers in well under this, and a miss returns so the full
+/// reconciliation can paint. Not a retry.
+const RESUME_ATTEMPT: Duration = Duration::from_millis(750);
 
 #[cfg(test)]
 mod tests;
@@ -676,6 +684,122 @@ fn effect_params(effect: super::RgbClusterEffect, period_ms: u16) -> ClusterEffe
         form: effect.form,
         ramp: effect.ramp,
     }
+}
+
+/// Claim `0x8071` at `feature_index` and paint `write` without asking the
+/// root feature for that index.
+///
+/// The read that checks the index uses [`RESUME_ATTEMPT`]. A broken pipe, a
+/// timeout, or an invalid index returns before [`RgbEffectsFeature::set_sw_control`].
+/// After a claim lands, a later failure restores the flags read before it.
+pub(super) async fn resume_cached(
+    write: LightingWrite,
+    shared: &crate::SharedChannel,
+    feature_index: u8,
+    cancelled: impl Fn() -> bool,
+    available: impl Fn() -> bool,
+) -> Result<Option<RgbControlLease>, WriteError> {
+    let channel = Arc::clone(shared.channel());
+    let index = shared.device_index();
+    let feature = RgbEffectsFeature::new(Arc::clone(&channel), index, feature_index);
+    let previous = match feature.get_sw_control_within(RESUME_ATTEMPT).await {
+        Ok(previous) => previous,
+        Err(error) => {
+            debug!(?error, "rgb resume skipped");
+            return Err(classify(error));
+        }
+    };
+    let scope = WriteScope {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        cancelled,
+        available,
+    };
+    scope.check()?;
+    let fresh = !previous.control.contains(SwControlFlags::ALL_CLUSTERS);
+    let control = crate::write::claimed_control(previous.control);
+    let events = crate::write::active_events();
+    info!(
+        feature = "0x8071",
+        function = "set_sw_control",
+        control = control.bits(),
+        events = events.bits(),
+        "lighting write"
+    );
+    if let Err(error) = feature.set_sw_control(control, events).await {
+        debug!(?error, "rgb resume skipped");
+        return Err(classify(error));
+    }
+    info!(
+        feature = "0x8071",
+        function = "set_sw_control",
+        "lighting write ok"
+    );
+    let color = write.color;
+    let host = match write.animation {
+        Some(animation) => super::HostLighting::Animate(animation),
+        None => super::HostLighting::Paint(color),
+    };
+    let painted = paint_claimed(&channel, index, feature_index, &host, color, fresh, &scope).await;
+    match painted {
+        Ok(unit) => Ok(Some(RgbControlLease {
+            control: previous.control,
+            events: previous.events,
+            device: unit,
+            feature_index,
+        })),
+        Err(error) => {
+            if let Err(restore_error) = feature
+                .set_sw_control(previous.control, previous.events)
+                .await
+            {
+                debug!(?error, ?restore_error, "rgb resume skipped");
+                return Err(classify(restore_error));
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Discover and paint after the claim. `Err` leaves the caller to restore.
+async fn paint_claimed(
+    channel: &Arc<HidppChannel>,
+    index: u8,
+    feature_index: u8,
+    host: &super::HostLighting,
+    color: Rgb,
+    fresh: bool,
+    scope: &WriteScope<impl Fn() -> bool, impl Fn() -> bool>,
+) -> Result<Option<[u8; 4]>, WriteError> {
+    let paint_on = RgbEffectsFeature::new(Arc::clone(channel), index, feature_index);
+    let mut device = scope.read(device(channel, index)).await?;
+    let unit = scope
+        .read(unit_id(&mut device, HidppOperation::Lighting))
+        .await?;
+    let clusters = discover(&paint_on, scope).await?;
+    let (statics, complete) = static_effects(&clusters);
+    if !complete {
+        debug!("rgb resume skipped");
+        return Err(WriteError::FeatureUnsupported {
+            feature_hex: FEATURE,
+        });
+    }
+    let engine = RgbEngine {
+        feature: Arc::new(paint_on),
+        unit,
+        clusters,
+        statics,
+        complete,
+    };
+    engine.repaint_held(host, Some(color), scope).await?;
+    if fresh {
+        info!(
+            feature = "0x8071",
+            "replaying cluster effects after a fresh claim"
+        );
+        scope.check()?;
+        engine.repaint_held(host, Some(color), scope).await?;
+    }
+    Ok(unit)
 }
 
 fn classify(error: Hidpp20Error) -> WriteError {

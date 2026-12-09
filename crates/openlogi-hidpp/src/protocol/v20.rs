@@ -1,5 +1,7 @@
 //! Implements functionality specific to HID++2.0.
 
+use std::time::Duration;
+
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 use thiserror::Error;
 
@@ -187,6 +189,28 @@ impl HidppChannel {
                 v20_response_predicate(header),
                 SEND_RESPONSE_TIMEOUT,
                 abandoned,
+            )
+            .await?;
+        decode_v20_response(response)
+    }
+
+    /// [`Self::send_v20`] with the caller's response budget.
+    ///
+    /// One attempt. The pending entry is released when `timeout` elapses, the
+    /// same way [`Self::send_with_timeout`] does, so a caller that then gives
+    /// up does not leave the header reserved for [`SEND_RESPONSE_TIMEOUT`].
+    pub async fn send_v20_within(
+        &self,
+        msg: Message,
+        timeout: Duration,
+    ) -> Result<Message, Hidpp20Error> {
+        let header = msg.header();
+        let response = self
+            .send_with(
+                msg.into(),
+                v20_response_predicate(header),
+                timeout,
+                AbandonedReply::Quarantine,
             )
             .await?;
         decode_v20_response(response)

@@ -1,5 +1,6 @@
 //! Specific device feature implementations.
 
+use std::time::Duration;
 use std::{any::Any, sync::Arc};
 
 use crate::{
@@ -292,6 +293,18 @@ impl FeatureEndpoint {
     ) -> Result<v20::Message, Hidpp20Error> {
         self.chan
             .send_v20_with(v20::Message::Short(self.header(function), args), abandoned)
+            .await
+    }
+
+    /// [`Self::call`] bounded by `timeout` instead of the channel default.
+    pub(crate) async fn call_within(
+        &self,
+        function: u8,
+        args: [u8; 3],
+        timeout: Duration,
+    ) -> Result<v20::Message, Hidpp20Error> {
+        self.chan
+            .send_v20_within(v20::Message::Short(self.header(function), args), timeout)
             .await
     }
 

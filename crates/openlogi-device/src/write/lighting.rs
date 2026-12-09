@@ -407,6 +407,21 @@ impl LightingWrite {
         }
     }
 
+    /// Claim and paint using a feature index the session already resolved.
+    ///
+    /// Does not ask the root feature for `0x8071`. A broken pipe, a timeout,
+    /// or an index the device rejects returns without a second try. The
+    /// caller then uses [`Self::apply_on`].
+    pub async fn resume_at_index(
+        self,
+        shared: &SharedChannel,
+        feature_index: u8,
+        cancelled: impl Fn() -> bool,
+        available: impl Fn() -> bool,
+    ) -> Result<Option<RgbControlLease>, WriteError> {
+        rgb::resume_cached(self, shared, feature_index, cancelled, available).await
+    }
+
     /// Paint through `0x8081`. With an `0x8071` effect engine the frame goes
     /// under its software control, since the firmware otherwise draws its own
     /// effect over host frames; without one there is nothing to claim. Zone
