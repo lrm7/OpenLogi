@@ -39,6 +39,7 @@ mod onboard;
 mod os_layout;
 mod pointer_scaling;
 mod report_rate;
+mod rgb_events;
 mod rgb_power;
 mod rgb_wake;
 mod sidetone;
@@ -115,6 +116,10 @@ pub use pointer_scaling::{
 pub(crate) use report_rate::set_report_rate_on_channel;
 pub use report_rate::{
     get_report_rate_info, get_report_rate_info_on, set_report_rate, set_report_rate_on,
+};
+pub use rgb_events::{
+    RgbClaimBytes, RgbEventProbe, RgbFrame, RgbPowerModeRead, event_plan, restored_claim,
+    rgb_unsolicited_frame, watch_rgb_events,
 };
 pub use rgb_power::{
     RgbPowerTimeouts, get_rgb_power_timeouts, get_rgb_power_timeouts_on, set_rgb_power_timeouts,

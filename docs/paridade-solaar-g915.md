@@ -17,6 +17,45 @@ voláteis `0x8071` da seção 1 (sem a UI), o repintar ao acordar, o brilho
 `0x8040`, os timeouts ao vivo e as linhas da tabela marcadas «Tem».
 O resto deste ficheiro é plano.
 
+## Premissa corrigida
+
+O teste do `5cca2df` no G915 X deixou o ping e a varredura quietos, e o
+teclado mesmo assim não escureceu. Depois do claim, nenhum quadro `0x8071`
+não solicitado chegou.
+
+Com o host no controle, quem faz idle e sleep é o host. O firmware só avisa
+que ficou parado (função 1, primeiro byte do payload `0`) e que voltou a ter
+actividade (primeiro byte `1`). Quem escurece, numa rampa até 50%, e quem
+apaga, com a função 8 `01 03 00` depois de sleep menos idle segundos, é o
+host. Ao chegar o tipo 1, o host manda a função 8 `01 01 00` e repinta.
+
+O claim que produz esses avisos é a função 5 `01 03 04`: controle `03`
+(`ALL_CLUSTERS|POWER_MODES`) e eventos `04` (aviso de sem actividade). Durante
+o idle o host troca para `01 03 02`, o aviso de actividade. Para largar, manda
+`01 00 00`. O claim do agente hoje continua `control=01` e `events=06`. Esta
+fase não muda o agente e não manda `0x8101`.
+
+`openlogi diag rgb-events` só observa. Lê `get_sw_control` e
+`get_power_mode_config`, grava o claim pedido, pinta uma vez um Static
+volátil em cada cluster que o lista (`RgbPersistence::VOLATILE`,
+`FullPower`) e, durante N segundos, imprime cada quadro `0x8071` não
+solicitado: função, software id, primeiro byte e payload. No fim, e também
+no Ctrl-C, repõe o claim lido e imprime `get_power_mode`. Não escreve a
+função 7, não chama `set_nv_config` e não grava EEPROM.
+
+A matriz, no teclado, com 90 s sem tocar e depois um toque. Não foi corrida
+nesta entrega:
+
+| | controle | eventos | comando |
+|---|---|---|---|
+| A | `01` | `06` | `openlogi diag rgb-events --control 01 --events 06 --seconds 90` |
+| B | `03` | `06` | `openlogi diag rgb-events --control 03 --events 06 --seconds 90` |
+| C | `03` | `04` | `openlogi diag rgb-events --control 03 --events 04 --seconds 90` |
+| D | `01` | `04` | `openlogi diag rgb-events --control 01 --events 04 --seconds 90` |
+
+`--device` escolhe pelo nome. `--color RRGGBB` pinta outra cor; sem ele, a
+cor é vermelho. O agente tem de estar parado: o comando toma o lock dele.
+
 ## 1. Efeitos de luz (`0x8071` v4, volátil)
 
 `crates/openlogi-device/src/write/lighting/rgb.rs` pinta a cor fixa
@@ -38,8 +77,9 @@ Zonas (clusters) vistas no dump:
 | Primary | 0 | `0x00` Disabled, `0x01` Static, `0x0a` Breathe, `0x15` Cycle, `0x16` Wave, `0x17` Ripple | Static: color, ramp. Breathe: color, period, form, intensity. Cycle: saturation, period, intensity. Wave: saturation, period, intensity, direction. Ripple: color, saturation, period |
 | Logo | 1 | `0x00` Disabled, `0x01` Static, `0x0a` Breathe, `0x15` Cycle | os mesmos, sem Wave nem Ripple |
 
-Estado observado, sem números de série: LED Control gravado `True`, ao vivo
-`False` (o firmware é quem manda). Primary gravado e ao vivo: efeito 22
+Estado observado, sem números de série, com o host fora do controle: LED
+Control gravado `True`, ao vivo `False` (o firmware é quem manda). Com o
+host no controle, a premissa acima substitui esta: o firmware só notifica. Primary gravado e ao vivo: efeito 22
 (`0x16` Wave), cor `62a0ea`, direção 1, intensidade 100, período 5000 ms,
 saturação 255. Logo gravado e ao vivo: efeito 1 (Static), cor `1a5fb4`.
 Idle gravado: efeito 22, cor `000000`, direção 1, intensidade 51, período
@@ -159,7 +199,7 @@ usado pelo agente.
 | Brilho no host (escala a cor) | nenhum HID++; é o campo `brightness` | Tem. `lighting_rgb` | feito | nenhum |
 | Breathe, Cycle, Wave, Ripple, Disabled por zona | `0x8071` ids `0x0a`, `0x15`, `0x16`, `0x17`, `0x00` | Tem, volátil. `RgbEngine::apply_animation` escreve o índice que `getEffectInfo` listou. Sem UI | feito | baixo: RAM. Não usar `NON_VOLATILE` |
 | Efeito gravado no teclado (o que volta com LED Control falso) | `0x8071` persistência NV / `get_onboard_effect_info` | Mostra, com `effect = "onboard"` ou `enabled = false`. Não edita o gravado | médio para ler, grande para gravar | alto: EEPROM |
-| Idle effect | `0x8071` efeito em `PowerModeTarget::PowerSave`, mais `getRgbPowerMode` | Não tem. Tipos existem (`RgbPowerMode`, `PowerModeTarget`); o agente não os chama | médio | médio. O idle ao vivo do dump não tem a forma do gravado |
+| Idle effect | `0x8071` função 8 no host, mais o aviso da função 1 | Não tem no agente. Com o host no controle, idle e sleep são dele; a fase 0 só observa com `diag rgb-events` | médio | médio |
 | Idle timeout / Sleep timeout | `0x8071` `get/set_power_mode_config` | Tem, config ao vivo. `set_rgb_power_timeouts_on` lê as flags e escreve só os dois segundos. Sem `set_nv_config` | feito | baixo: RAM. No G915 X lido em 08/12: 60 s e 300 s, flags 0 |
 | Luz por tecla | `0x8081` | Parcial: cor única em todas as zonas. `PerKeyV2Target::paint` em `write/lighting.rs` | grande (mapa de teclas + UI) | médio: exige o lease `0x8071`, senão o firmware tapa o quadro. Não gravar o quadro |
 | Brilho de hardware (lido: 25 ao vivo) | `0x8040` | Leitura sim. Escrita só se `TRANSIENT` estiver no byte de capabilities. No G915 X (`0x03`) `set_hardware_brightness_on` recusa e não chama a função 2 | feito para ler; escrita bloqueada neste aparelho | baixo: não grava. Não há caminho volátil na função 2 |
@@ -184,7 +224,7 @@ Cada um cabe numa revisão. Nenhum grava EEPROM salvo o que diz «gravar».
 1. **Feito neste PR.** `lighting.enabled = false` larga o `0x8071` e não pinta preto, na hora e na reconexão. Leases de outros routes ficam.
 2. **Leitura.** `openlogi diag` imprime clusters, `effect_id`, capabilities, sw control, power-mode config e brilho `0x8040`, sem `set*`. Confirma os parâmetros do Wave/Ripple no aparelho real.
 3. **Feito.** Efeitos voláteis `0x8071`: schema da seção 1, CLI, escrita RAM, reaplicar na reconexão. Sem UI. `enabled = false` continua a largar o lease. Sem `0x8070`.
-4. **Feito.** Repintar depois do idle, só com lease activo, a reenviar o efeito do passo 3 (ou a devolver o onboard se `enabled = false`). O claim pede as notificações de actividade e não toma `POWER_MODES`. O `#2751` toma esse bit; este não.
+4. **Feito o repintar, por refazer o idle.** O claim do agente pede as notificações de actividade e não toma `POWER_MODES`. No `5cca2df` o teclado não escureceu e não mandou quadro nenhum. A premissa corrigida no topo diz que, com o host no controle, quem escurece e quem apaga é o host. O agente ainda não faz isso. `diag rgb-events` é a leitura para a matriz A–D.
 5. **Feito como leitura.** Brilho `0x8040` separado do scale do host. O intervalo vem de `get_info`. Sem `set_nv_config`. Neste aparelho o byte de capabilities é `0x03` (brilho de hardware e eventos, sem transient). A função 2 não tem flag volátil, por isso `--set` fica bloqueado e o valor gravado não muda.
 6. **Feito.** Timeouts de idle e sleep via `set_power_mode_config`, ao vivo, com as flags devolvidas como foram lidas. `0` é recusado; `65535` é nunca. `persist = true` continua fora: não há escrita NV.
 7. **Quadro `0x8081` por tecla**, por baixo do lease, volátil. O efeito de zona e o quadro não se pisam: o efeito `static` é a base, como `apply_per_key` já faz para a cor única.

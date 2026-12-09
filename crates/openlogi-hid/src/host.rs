@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use openlogi_core::color::Rgb;
 use openlogi_core::device::{DeviceInventory, LightState, StandaloneDevice};
 use openlogi_core::hid::{FnLockState, LightCommand, OnboardState, PairingError, WriteError};
 
@@ -27,8 +28,8 @@ use openlogi_device::inventory::{Enumerator, InventoryError};
 use openlogi_device::pairing::PairingReceiver;
 use openlogi_device::write::{
     self as device, Dpi, DpiInfo, FeatureEntry, FirmwareEntity, HapticWaveform, HardwareBrightness,
-    LightingMethod, LitraModel, PointerScaling, ReprogControlEntry, RgbPowerTimeouts,
-    ScrollResolution, ScrollWheelMode, SidetoneLevel,
+    LightingMethod, LitraModel, PointerScaling, ReprogControlEntry, RgbClaimBytes, RgbEventProbe,
+    RgbPowerTimeouts, ScrollResolution, ScrollWheelMode, SidetoneLevel,
 };
 use openlogi_device::{ButtonSpyError, ButtonSpyWatch, LightWatch};
 use openlogi_device::{DeviceIoGate, DeviceIoSignal, DeviceRoute};
@@ -98,6 +99,17 @@ pub async fn set_hardware_brightness(
     value: u16,
 ) -> Result<HardwareBrightness, WriteError> {
     device::set_hardware_brightness(&*native_backend(), route, value).await
+}
+
+/// Claim `0x8071` as `requested` says, paint one volatile Static, and listen.
+///
+/// The caller restores the previous claim with [`RgbEventProbe::finish`].
+pub async fn watch_rgb_events(
+    route: &DeviceRoute,
+    requested: RgbClaimBytes,
+    color: Rgb,
+) -> Result<RgbEventProbe, WriteError> {
+    device::watch_rgb_events(&*native_backend(), route, requested, color).await
 }
 
 /// Read the live `0x8071` idle and sleep timeouts of `route`.
