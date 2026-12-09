@@ -131,6 +131,36 @@ To install the CLI binary on `PATH`:
 cargo install --path crates/openlogi
 ```
 
+### Running a built agent against hardware
+
+A `cargo build` of `openlogi-agent` is not the installed agent. Stop the
+installed agent first, then start the build you want to watch:
+
+```sh
+systemctl --user stop openlogi-agent.service
+OPENLOGI_NO_AUTOSTART=1 RUST_LOG=debug ./target/release/openlogi-agent
+```
+
+`OPENLOGI_NO_AUTOSTART=1` (also `true` or `yes`) makes that process skip
+autostart entirely: it does not write
+`~/.config/autostart/openlogi-agent.desktop` or
+`~/.local/share/systemd/user/openlogi-agent.service`, and it does not enable
+or disable a unit. A binary named `openlogi-agent` outside an install `bin`
+directory — a cargo `target` build, or a binary copied somewhere else —
+skips that write on its own and removes a generated unit that launches that
+exact binary, so a previous test run does not shadow `/usr/bin/openlogi-agent`.
+Set the variable for an installed binary too; that path leaves an existing
+entry in place.
+
+`OPENLOGI_LOG` is the filter when it is set. Otherwise `RUST_LOG` is used,
+so `RUST_LOG=debug` shows debug events, including the HID++ report bytes.
+Info stays the default. Lighting lines at info say whether the device's
+lighting block matched and why, each `0x8071` / `0x8081` / `0x8040` write and
+its reply, and a keyboard activity notification plus whether it started a
+repaint. The same lines go to stderr and to `agent.<date>.log` under the
+agent's state directory. A config file that does not parse is a warning that
+names the field; the agent then runs on defaults and applies no lighting.
+
 ### macOS input-hook safety
 
 The agent's input-hook watchdog gives CoreGraphics permission probes a 10-second budget. After a probe returns, tap servicing and teardown use a fresh 1.5-second budget. Teardown keeps that short budget when Accessibility is revoked or the re-arm limit is reached. The watchdog exits the agent if cleanup stalls, so macOS releases the process-owned tap.

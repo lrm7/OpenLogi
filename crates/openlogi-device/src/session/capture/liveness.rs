@@ -6,11 +6,11 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-/// A channel must be wholly idle for this long before capture probes it.
+/// How long a watched session stays quiet before its deadline fires.
+///
+/// The deadline sends no HID++. A root ping would reset the firmware
+/// inactivity counter, and an RGB keyboard would never dim.
 pub(super) const IDLE_INTERVAL: Duration = Duration::from_secs(20);
-
-/// Consecutive all-silent probes after which capture replaces the channel.
-const SILENT_STRIKES_BEFORE_RESTART: u8 = 2;
 
 /// Coalescing signal that the HID++ read thread delivered at least one report.
 ///
@@ -56,29 +56,12 @@ impl ChannelActivity {
     }
 }
 
-/// Whether one completed probe observed delivery on the capture channel.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PingOutcome {
-    /// A response arrived, regardless of whether it was a pong or HID++ error.
-    Delivered,
-    /// Neither a response nor any other report arrived before the timeout.
-    AllSilent,
-    /// The channel failed before delivery could be established.
-    ChannelFailed,
-}
-
-/// What capture should do after accounting for a completed probe.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum LivenessDecision {
-    Continue,
-    Restart,
-}
-
-/// Pure deadline and strike state for one capture channel.
+/// Quiet-deadline state for one capture channel.
+///
+/// A due deadline is postponed. It is not a probe.
 pub(super) struct CaptureLiveness {
     activity_seq: u64,
     idle_deadline: Instant,
-    silent_strikes: u8,
 }
 
 impl CaptureLiveness {
@@ -86,7 +69,6 @@ impl CaptureLiveness {
         Self {
             activity_seq,
             idle_deadline: now + IDLE_INTERVAL,
-            silent_strikes: 0,
         }
     }
 
@@ -98,43 +80,23 @@ impl CaptureLiveness {
         self.idle_deadline
     }
 
-    /// Account for delivered reports and defer probing until another complete
-    /// idle interval has elapsed. Any delivery also clears a silent strike.
+    /// Account for delivered reports and start another quiet interval.
     pub(super) fn record_activity(&mut self, now: Instant, seq: u64) {
         let _ = self.take_activity(now, seq);
     }
 
     /// Re-check activity when the current timer expires. This closes the race
     /// where a report lands as the deadline becomes ready.
+    ///
+    /// A `true` result is not a probe. The monitor postpones the deadline and
+    /// sends nothing.
     pub(super) fn ping_due(&mut self, now: Instant, seq: u64) -> bool {
         !self.take_activity(now, seq) && now >= self.idle_deadline
     }
 
-    /// Account for a completed probe and schedule the next one after another
-    /// full interval. Activity racing an all-silent result proves delivery and
-    /// wins over the strike.
-    pub(super) fn finish_ping(
-        &mut self,
-        now: Instant,
-        seq: u64,
-        outcome: PingOutcome,
-    ) -> LivenessDecision {
-        let activity = self.take_activity(now, seq);
+    /// Move the quiet deadline forward without touching the device.
+    pub(super) fn postpone(&mut self, now: Instant) {
         self.idle_deadline = now + IDLE_INTERVAL;
-        if outcome == PingOutcome::ChannelFailed {
-            return LivenessDecision::Restart;
-        }
-        if activity || outcome == PingOutcome::Delivered {
-            self.silent_strikes = 0;
-            return LivenessDecision::Continue;
-        }
-
-        self.silent_strikes = self.silent_strikes.saturating_add(1);
-        if self.silent_strikes >= SILENT_STRIKES_BEFORE_RESTART {
-            LivenessDecision::Restart
-        } else {
-            LivenessDecision::Continue
-        }
     }
 
     fn take_activity(&mut self, now: Instant, seq: u64) -> bool {
@@ -143,7 +105,6 @@ impl CaptureLiveness {
         }
         self.activity_seq = seq;
         self.idle_deadline = now + IDLE_INTERVAL;
-        self.silent_strikes = 0;
         true
     }
 }
@@ -171,67 +132,18 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn idle_ping_is_scheduled_after_each_full_interval() {
+    async fn a_due_deadline_is_postponed_without_a_probe() {
         let activity = ChannelActivity::default();
         let mut liveness = CaptureLiveness::new(Instant::now(), activity.seq());
-        let almost_idle = IDLE_INTERVAL
-            .checked_sub(Duration::from_millis(1))
-            .expect("the test offset is shorter than the idle interval");
 
-        tokio::time::advance(almost_idle).await;
+        tokio::time::advance(IDLE_INTERVAL).await;
+        let now = Instant::now();
+        assert!(liveness.ping_due(now, activity.seq()));
+        liveness.postpone(now);
         assert!(!liveness.ping_due(Instant::now(), activity.seq()));
-        tokio::time::advance(Duration::from_millis(1)).await;
+
+        tokio::time::advance(IDLE_INTERVAL).await;
         assert!(liveness.ping_due(Instant::now(), activity.seq()));
-        assert!(matches!(
-            liveness.finish_ping(Instant::now(), activity.seq(), PingOutcome::AllSilent,),
-            LivenessDecision::Continue
-        ));
-
-        tokio::time::advance(almost_idle).await;
-        assert!(!liveness.ping_due(Instant::now(), activity.seq()));
-        tokio::time::advance(Duration::from_millis(1)).await;
-        assert!(liveness.ping_due(Instant::now(), activity.seq()));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn delivery_resets_a_silent_strike() {
-        let activity = ChannelActivity::default();
-        let mut liveness = CaptureLiveness::new(Instant::now(), activity.seq());
-
-        tokio::time::advance(IDLE_INTERVAL).await;
-        assert!(matches!(
-            liveness.finish_ping(Instant::now(), activity.seq(), PingOutcome::AllSilent,),
-            LivenessDecision::Continue
-        ));
-
-        tokio::time::advance(IDLE_INTERVAL).await;
-        assert!(matches!(
-            liveness.finish_ping(Instant::now(), activity.seq(), PingOutcome::Delivered,),
-            LivenessDecision::Continue
-        ));
-
-        tokio::time::advance(IDLE_INTERVAL).await;
-        assert!(matches!(
-            liveness.finish_ping(Instant::now(), activity.seq(), PingOutcome::AllSilent,),
-            LivenessDecision::Continue
-        ));
-        tokio::time::advance(IDLE_INTERVAL).await;
-        assert!(matches!(
-            liveness.finish_ping(Instant::now(), activity.seq(), PingOutcome::AllSilent,),
-            LivenessDecision::Restart
-        ));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn channel_failure_restarts_without_a_second_probe() {
-        let activity = ChannelActivity::default();
-        let mut liveness = CaptureLiveness::new(Instant::now(), activity.seq());
-
-        tokio::time::advance(IDLE_INTERVAL).await;
-        assert!(matches!(
-            liveness.finish_ping(Instant::now(), activity.seq(), PingOutcome::ChannelFailed,),
-            LivenessDecision::Restart
-        ));
     }
 
     #[tokio::test(start_paused = true)]

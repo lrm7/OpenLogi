@@ -51,6 +51,7 @@ pub use flow::{
 pub use function_key::FunctionKey;
 pub use identity::canonical_device_key;
 pub use key_trigger::{KeyModifiers, KeyTrigger, KeyboardConfig, ParseTriggerError};
+pub use per_device::LightingConfigMatch;
 pub use revision::ConfigRevision;
 pub use settings::LightSettings;
 pub use settings::{
@@ -68,6 +69,12 @@ use crate::binding::{Binding, ButtonId, GestureDirection};
 /// The schema version the current build produces. Bumped whenever the
 /// persisted shape or enum vocabulary changes; readers inspect this value
 /// before consuming the rest of the file.
+///
+/// v13 adds the keyboard's HID++ `0x8040` brightness and the live `0x8071`
+/// idle and sleep timeouts (`hardware_brightness`, `idle_timeout_s`,
+/// `sleep_timeout_s`) on the device, beside `lighting`. Older files omit
+/// them and leave the keyboard's own values. The bump makes a v12 build
+/// refuse a file that stores them at the version check.
 ///
 /// v12 adds the lighting effect fields (`effect`, period, intensity,
 /// saturation, direction, form, ramp, and an optional logo zone). Older files
@@ -138,7 +145,7 @@ use crate::binding::{Binding, ButtonId, GestureDirection};
 /// next save; [`Config::load_from_path`] accepts supported versions `1` through
 /// [`SCHEMA_VERSION`] so an invalid or forward file fails loudly instead of
 /// silently losing bindings.
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 13;
 
 /// Top-level config document.
 #[derive(Debug, Clone, Serialize, Deserialize)]

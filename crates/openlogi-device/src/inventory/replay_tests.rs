@@ -10,12 +10,145 @@ use super::cache::{CACHE_MISS_GRACE, CacheKey, REFRESH_INTERVAL};
 use super::events::{HidppEventSource, event_channel, observed_event_channel};
 use super::replay_test_support::{
     BOLT_CHANNEL, BOLT_UID, BoltSlot, DIRECT_CHANNEL, HEADSET_CHANNEL, HEADSET_PRODUCT_ID,
-    adc_error, adc_reading, battery_only_fixture, bolt_fixture, connection_notification,
-    direct_fixture, headset_fixture, lock_key_fixture, malformed_dpi_fixture, setting_fixture,
-    short, voltage_reading,
+    adc_error, adc_reading, battery_only_fixture, bolt_fixture, bolt_fixture_passes,
+    connection_notification, direct_fixture, headset_fixture, lock_key_fixture,
+    malformed_dpi_fixture, setting_fixture, short, voltage_reading,
 };
-use crate::replay::{ChannelConnection, NodePresence, OpenOutcome, ReplayBackend, ReplayTopology};
+use crate::replay::{
+    ChannelConnection, NodePresence, OpenOutcome, ReceiverLinkState, ReceiverSlotState,
+    ReplayBackend, ReplayTopology,
+};
 use crate::{ChannelRegistry, get_dpi};
+
+fn recovery_enumerator(
+    tag: &str,
+    passes: &[Vec<BoltSlot>],
+) -> (Arc<ReplayBackend>, Enumerator, crate::backend::NodeId) {
+    let fixture = bolt_fixture_passes(tag, passes);
+    let node_id = fixture.node_id.clone();
+    let backend = Arc::new(
+        ReplayBackend::new(
+            ReplayTopology {
+                nodes: vec![fixture.node],
+                channels: vec![fixture.channel],
+            },
+            vec![fixture.cassette],
+        )
+        .expect("valid Bolt replay"),
+    );
+    let mut enumerator = Enumerator::with_backend(backend.clone());
+    enumerator.timeouts.arrival_drain = Duration::ZERO;
+    (backend, enumerator, node_id)
+}
+
+fn written_len(backend: &ReplayBackend) -> usize {
+    backend
+        .channel_completion(BOLT_CHANNEL)
+        .expect("known channel")
+        .written_reports
+        .len()
+}
+
+/// A recovery pass with every known device online sends no HID++ at all.
+#[tokio::test]
+async fn recovery_with_every_device_online_sends_no_hidpp() {
+    let keyboard = BoltSlot {
+        slot: 1,
+        online: true,
+    };
+    let mouse = BoltSlot {
+        slot: 2,
+        online: true,
+    };
+    let (backend, mut enumerator, node_id) =
+        recovery_enumerator("recovery-quiet", &[vec![keyboard, mouse]]);
+    let initial = enumerator.enumerate().await.expect("initial probe");
+    assert!(
+        initial
+            .iter()
+            .flat_map(|inventory| &inventory.paired)
+            .all(|device| device.online)
+    );
+    let writes = written_len(&backend);
+    let opens = backend.open_count(&node_id).expect("known node");
+
+    let quiet = enumerator
+        .enumerate_recovery()
+        .await
+        .expect("quiet recovery");
+    assert_eq!(quiet, initial);
+    assert_eq!(written_len(&backend), writes);
+    assert_eq!(backend.open_count(&node_id).expect("known node"), opens);
+}
+
+/// A slot that dropped is probed on the next recovery. The sibling that
+/// stayed online is not addressed.
+#[tokio::test]
+async fn recovery_rediscovers_a_dropped_slot_without_addressing_its_online_sibling() {
+    let keyboard = BoltSlot {
+        slot: 1,
+        online: true,
+    };
+    let mouse_online = BoltSlot {
+        slot: 2,
+        online: true,
+    };
+    let mouse_offline = BoltSlot {
+        slot: 2,
+        online: false,
+    };
+    let (backend, mut enumerator, node_id) = recovery_enumerator(
+        "recovery-rediscover",
+        &[
+            vec![keyboard, mouse_online],
+            vec![keyboard, mouse_offline],
+            vec![keyboard, mouse_online],
+        ],
+    );
+    enumerator.enumerate().await.expect("initial probe");
+    backend
+        .set_receiver_slot_state(
+            &node_id,
+            2,
+            ReceiverSlotState::Paired(ReceiverLinkState::Offline),
+        )
+        .expect("declared slot");
+    let dropped = enumerator.enumerate().await.expect("drop is observed");
+    assert!(
+        dropped
+            .iter()
+            .flat_map(|inventory| &inventory.paired)
+            .any(|device| device.slot == 2 && !device.online)
+    );
+    let before = written_len(&backend);
+    backend
+        .set_receiver_slot_state(
+            &node_id,
+            2,
+            ReceiverSlotState::Paired(ReceiverLinkState::Online),
+        )
+        .expect("declared slot");
+    let found = enumerator
+        .enumerate_recovery()
+        .await
+        .expect("recovery probes the dropped slot");
+    assert!(
+        found
+            .iter()
+            .flat_map(|inventory| &inventory.paired)
+            .any(|device| device.slot == 2 && device.online)
+    );
+    let reports = backend
+        .channel_completion(BOLT_CHANNEL)
+        .expect("known channel")
+        .written_reports;
+    assert!(reports.len() > before);
+    assert!(
+        reports[before..]
+            .iter()
+            .all(|report| report.get(1) != Some(&1))
+    );
+}
 
 #[tokio::test]
 async fn empty_receiver_inventory_preserves_its_selected_open_error_after_channels_close() {
@@ -566,9 +699,9 @@ async fn disconnected_direct_channel_replays_last_good_then_opens_a_replacement(
         .expect("the initial probe cassette is consumed");
 }
 
-/// Capture's liveness ping can find a direct channel dead while inventory
-/// still publishes it and would need two failed probes, each up to its whole
-/// timeout, to notice (#2020). A report retires it on the very next pass.
+/// A dead-channel report retires a direct channel inventory still publishes.
+/// Inventory would otherwise need two failed probes, each up to its whole
+/// timeout, to notice (#2020). The report retires it on the very next pass.
 #[tokio::test]
 async fn a_direct_channel_capture_reports_dead_retires_on_the_next_pass() {
     let fixture = direct_fixture(OpenOutcome::Hidpp, 1);

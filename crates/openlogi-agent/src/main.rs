@@ -100,7 +100,10 @@ fn main() {
     binary_watch::spawn(shutdown_tx.clone());
 
     let config = Config::load_or_default().unwrap_or_else(|e| {
-        warn!(error = %e, "could not load config.toml; using defaults");
+        warn!(
+            error = %e,
+            "could not load config.toml; using defaults, so no device lighting is applied"
+        );
         Config::default()
     });
     // The tray renders localized strings; resolve the stored preference (or

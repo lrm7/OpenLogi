@@ -350,6 +350,7 @@ async fn run_watcher(
     let (event_notifier, mut hid_events) = openlogi_hid::inventory::events::event_channel();
     let backlight_events = hid_events.backlights();
     let lock_key_events = hid_events.take_lock_keys();
+    let rgb_links = hid_events.take_rgb_links();
     let mut enumerator = hardware.enumerator().with_event_notifier(event_notifier);
     if let Some(registry) = registry {
         enumerator = enumerator.with_registry(registry);
@@ -378,6 +379,7 @@ async fn run_watcher(
         state: WatchState::default(),
         hotplug,
         hid_events,
+        rgb_links,
         schedule: Schedule::new(now),
         wake_detector: WakeDetector::new(SystemTime::now(), now),
         device_io,
@@ -464,6 +466,7 @@ struct InventoryWorker {
     state: WatchState,
     hotplug: Option<openlogi_hid::backend::HotplugStream>,
     hid_events: openlogi_hid::inventory::events::EventReceiver,
+    rgb_links: tokio::sync::mpsc::Receiver<openlogi_hid::inventory::events::RgbLinkNotice>,
     schedule: Schedule,
     wake_detector: WakeDetector,
     device_io: DeviceIoGate,
@@ -506,7 +509,15 @@ impl InventoryWorker {
                 }
             }
             ReconcileTrigger::HidEvent(source) => {
-                debug!(?source, "HID++ lifecycle event — reconciling inventory");
+                // Ahead of the settle and the arrival trigger, so a keyboard
+                // this session already drives is repainted while the probe
+                // is still failing its first trigger.
+                self.resume_rgb_links();
+                info!(
+                    reason = source.reconcile_reason(),
+                    ?source,
+                    "reconciling inventory"
+                );
                 tokio::time::sleep(HID_EVENT_SETTLE).await;
                 // The settle drain coalesces a burst into one reconciliation,
                 // but a `0x1d4b` reconnect broadcast anywhere in the burst
@@ -516,6 +527,7 @@ impl InventoryWorker {
                 while let Ok(drained) = self.hid_events.try_recv() {
                     device_wake |= drained == HidppEventSource::WirelessDeviceStatus;
                 }
+                self.resume_rgb_links();
                 if device_wake && self.events.send(InventoryEvent::DeviceWake).is_err() {
                     return false;
                 }
@@ -538,13 +550,32 @@ impl InventoryWorker {
         true
     }
 
+    fn resume_rgb_links(&mut self) {
+        while let Ok(link) = self.rgb_links.try_recv() {
+            crate::hardware::rgb_resume::on_link(&link);
+        }
+    }
+
     async fn reconcile(&mut self, trigger: ReconcileTrigger) -> bool {
+        // Hid++ events log in `settle_trigger`, where the source is still in
+        // scope for the drain. Every other reason is logged here so a
+        // reconciliation always says why it ran.
+        if !matches!(trigger, ReconcileTrigger::HidEvent(_)) {
+            info!(reason = trigger.reason(), ?trigger, "reconciling inventory");
+        }
         // Recovery uses this instant: enumerate stamps `probed_at` from its own
         // start, and the cache stays fresh through `PROBE_CACHE_FRESHNESS`.
         // Repair retries use completion, or a pass longer than
         // `FAST_RETRY_DELAY` would already be due when it returns (#1774).
         let started = Instant::now();
-        let result = self.enumerator.enumerate().await;
+        // A recovery scan must not address a device that is already online.
+        // A ping, a feature walk, a battery read, or an arrival trigger resets
+        // the firmware idle timer, so an RGB keyboard never dims.
+        let result = if trigger == ReconcileTrigger::RecoveryScan {
+            self.enumerator.enumerate_recovery().await
+        } else {
+            self.enumerator.enumerate().await
+        };
         self.complete_enumeration(trigger, result, started).await
     }
 
@@ -631,6 +662,14 @@ impl InventoryWorker {
                     warn!("hotplug stream ended — recovery scan remains active");
                 },
                 Some(source) = self.hid_events.recv() => {
+                    if !source.reconciles_inventory() {
+                        debug!(
+                            reason = source.reconcile_reason(),
+                            ?source,
+                            "HID++ notification is not an inventory change"
+                        );
+                        continue;
+                    }
                     break ReconcileTrigger::HidEvent(source);
                 }
                 () = self.enumerator.dead_channel_reported() => {

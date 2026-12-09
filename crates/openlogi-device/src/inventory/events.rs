@@ -20,12 +20,17 @@
 //! compared with the device's last lock state, and each key that changed goes
 //! to the on-screen indicator ([`EventReceiver::take_lock_keys`]).
 //!
+//! A receiver slot that comes online also publishes [`RgbLinkNotice`] on its
+//! own queue. A host that already knows that device can repaint before the
+//! reconciliation this notification still requests. Offline slots and the
+//! arrival trigger's own rebroadcasts are not published there.
+//!
 //! [`PairedDevice::settings_revision`]: openlogi_core::device::PairedDevice::settings_revision
 
 mod lock_keys;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 use hidpp::channel::{HidppChannel, HidppMessage, MessageListenerGuard};
 use hidpp::feature::CreatableFeature;
@@ -100,8 +105,10 @@ pub enum HidppEventSource {
     /// sensor, or the battery.
     Backlight,
     /// A mouse's `HiResWheel` (`0x2121`) feature reported its wheel switching
-    /// between ratchet and free-spin on the device. The wheel mode a client
-    /// shows is the SmartShift one, which the client re-reads.
+    /// between ratchet and free-spin. This is not a presence change: the
+    /// arrival trigger a full reconciliation sends makes the mouse emit the
+    /// same notification again, and probing the keyboard on that loop keeps
+    /// it awake. See [`Self::reconciles_inventory`].
     HiResWheelRatchet,
 }
 
@@ -117,8 +124,37 @@ impl HidppEventSource {
                 | Self::DisableKeys
                 | Self::ExtendedReportRate
                 | Self::Backlight
-                | Self::HiResWheelRatchet
         )
+    }
+
+    /// Whether the inventory watcher should run a reconciliation for this
+    /// notification.
+    ///
+    /// A ratchet notification is recognized and then dropped. Reconciling it
+    /// calls `trigger_device_arrival`, the mouse answers with another ratchet
+    /// report, and the next pass probes every paired device — including a
+    /// keyboard whose idle timer that traffic resets.
+    #[must_use]
+    pub const fn reconciles_inventory(self) -> bool {
+        !matches!(self, Self::HiResWheelRatchet)
+    }
+
+    /// Why a reconciliation triggered by this notification is running.
+    #[must_use]
+    pub const fn reconcile_reason(self) -> &'static str {
+        match self {
+            Self::ReceiverConnection => "receiver device connected or disconnected",
+            Self::WirelessDeviceStatus => "device woke or reconnected",
+            Self::BatteryStatus | Self::UnifiedBattery | Self::BatteryVoltage => "battery report",
+            Self::AdcMeasurement => "adc measurement",
+            Self::FnInversion => "fn lock changed on the device",
+            Self::ExtendedDpi => "dpi changed on the device",
+            Self::MultiPlatform => "platform changed on the device",
+            Self::DisableKeys => "disabled keys changed on the device",
+            Self::ExtendedReportRate => "report rate changed on the device",
+            Self::Backlight => "backlight changed on the device",
+            Self::HiResWheelRatchet => "hi-res wheel ratchet is not an inventory change",
+        }
     }
 }
 
@@ -193,6 +229,25 @@ impl LockKeyUpdate {
 /// them, so only a stalled indicator fills it.
 const LOCK_KEY_QUEUE: usize = 8;
 
+/// How many online-slot notices wait for the lighting resume. A burst past
+/// this is dropped; the reconciliation still paints.
+const RGB_LINK_QUEUE: usize = 8;
+
+/// A paired slot whose link just came up, on the channel that reported it.
+///
+/// `slot` is the receiver's device index. `wpid` is the wireless product id
+/// from the connection notice. The weak channel does not keep the connection
+/// open.
+#[derive(Clone, Debug)]
+pub struct RgbLinkNotice {
+    /// The receiver channel the notice arrived on.
+    pub channel: Weak<HidppChannel>,
+    /// Pairing slot, which is the HID++ device index on that receiver.
+    pub slot: u8,
+    /// Wireless product id reported with the connection.
+    pub wpid: u16,
+}
+
 /// The sending half of the HID++ notification channels.
 ///
 /// Clones are installed only on inventory-owned channels. Reconciliation
@@ -207,11 +262,22 @@ pub struct EventNotifier {
     sender: mpsc::Sender<HidppEventSource>,
     backlight: watch::Sender<Option<BacklightUpdate>>,
     lock_keys: mpsc::Sender<LockKeyUpdate>,
+    rgb_links: mpsc::Sender<RgbLinkNotice>,
     #[cfg(test)]
     observation: Option<Arc<EventObservation>>,
 }
 
 impl EventNotifier {
+    /// Queue `source` the way a channel listener does.
+    ///
+    /// The production listener is the only caller of [`Self::notify`]. Tests
+    /// of a watcher that does not own a HID channel use this to show that a
+    /// notification does not start a probe.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn emit_for_test(&self, source: HidppEventSource) {
+        self.notify(source);
+    }
+
     fn notify(&self, source: HidppEventSource) {
         let _ = self.sender.try_send(source);
         #[cfg(test)]
@@ -230,6 +296,12 @@ impl EventNotifier {
             debug!(?update, "lock-key update dropped: indicator not reading");
         }
     }
+
+    fn notify_rgb_link(&self, notice: RgbLinkNotice) {
+        if self.rgb_links.try_send(notice).is_err() {
+            debug!("rgb link dropped: resume not reading");
+        }
+    }
 }
 
 /// The receiving half of the reconciliation-request queue, the latest
@@ -238,6 +310,7 @@ pub struct EventReceiver {
     lifecycle: mpsc::Receiver<HidppEventSource>,
     backlight: watch::Receiver<Option<BacklightUpdate>>,
     lock_keys: Option<mpsc::Receiver<LockKeyUpdate>>,
+    rgb_links: Option<mpsc::Receiver<RgbLinkNotice>>,
 }
 
 impl EventReceiver {
@@ -267,6 +340,12 @@ impl EventReceiver {
     pub fn take_lock_keys(&mut self) -> Option<mpsc::Receiver<LockKeyUpdate>> {
         self.lock_keys.take()
     }
+
+    /// Take the online-slot notices. A second call gets a queue nothing sends
+    /// on, so a reader that already holds them is the only one.
+    pub fn take_rgb_links(&mut self) -> mpsc::Receiver<RgbLinkNotice> {
+        self.rgb_links.take().unwrap_or_else(|| mpsc::channel(1).1)
+    }
 }
 
 /// Build the reconciliation, backlight and lock-key channels used by an
@@ -276,11 +355,13 @@ pub fn event_channel() -> (EventNotifier, EventReceiver) {
     let (sender, receiver) = mpsc::channel(1);
     let (backlight, backlight_receiver) = watch::channel(None);
     let (lock_keys, lock_key_receiver) = mpsc::channel(LOCK_KEY_QUEUE);
+    let (rgb_links, rgb_link_receiver) = mpsc::channel(RGB_LINK_QUEUE);
     (
         EventNotifier {
             sender,
             backlight,
             lock_keys,
+            rgb_links,
             #[cfg(test)]
             observation: None,
         },
@@ -288,6 +369,7 @@ pub fn event_channel() -> (EventNotifier, EventReceiver) {
             lifecycle: receiver,
             backlight: backlight_receiver,
             lock_keys: Some(lock_key_receiver),
+            rgb_links: Some(rgb_link_receiver),
         },
     )
 }
@@ -323,6 +405,7 @@ pub(crate) fn observed_event_channel() -> (EventNotifier, EventReceiver, EventOb
     let (sender, receiver) = mpsc::channel(1);
     let (backlight, backlight_receiver) = watch::channel(None);
     let (lock_keys, lock_key_receiver) = mpsc::channel(LOCK_KEY_QUEUE);
+    let (rgb_links, rgb_link_receiver) = mpsc::channel(RGB_LINK_QUEUE);
     let observation = Arc::new(EventObservation {
         count: AtomicUsize::new(0),
         changed: Notify::new(),
@@ -332,12 +415,14 @@ pub(crate) fn observed_event_channel() -> (EventNotifier, EventReceiver, EventOb
             sender,
             backlight,
             lock_keys,
+            rgb_links,
             observation: Some(Arc::clone(&observation)),
         },
         EventReceiver {
             lifecycle: receiver,
             backlight: backlight_receiver,
             lock_keys: Some(lock_key_receiver),
+            rgb_links: Some(rgb_link_receiver),
         },
         EventObserver { observation },
     )
@@ -516,38 +601,77 @@ struct LockKeyRead {
 
 struct SubscriptionState {
     protocol: Option<ReceiverProtocol>,
+    channel: Weak<HidppChannel>,
     devices: RwLock<Vec<DeviceEvents>>,
     receiver_snapshot_depth: AtomicUsize,
     notifier: EventNotifier,
 }
 
+/// The slot a receiver connection notice names, when `raw` is one.
+struct SlotLink {
+    index: u8,
+    online: bool,
+    wpid: u16,
+}
+
+fn slot_link(protocol: Option<ReceiverProtocol>, raw: HidppMessage) -> Option<SlotLink> {
+    let message = v10::Message::from(raw);
+    let (index, online, wpid) = match protocol {
+        Some(ReceiverProtocol::Bolt) => match bolt::decode_notification(&message) {
+            Some(bolt::Event::DeviceConnection(connection)) => {
+                (connection.index, connection.online, connection.wpid)
+            }
+            _ => return None,
+        },
+        Some(ReceiverProtocol::Unifying) => match unifying::decode_notification(&message) {
+            Some(unifying::Event::DeviceConnection(connection)) => {
+                (connection.index, connection.online, connection.wpid)
+            }
+            _ => return None,
+        },
+        None => return None,
+    };
+    Some(SlotLink {
+        index,
+        online,
+        wpid,
+    })
+}
+
 impl SubscriptionState {
+    /// The reconciliation this report asks for, if it is a real presence or
+    /// settings change. A HiResWheel ratchet is recognized by [`Self::decode`]
+    /// and then dropped here, so a burst of them cannot enqueue a probe.
+    fn reconciliation_request(&self, raw: HidppMessage, matched: bool) -> Option<HidppEventSource> {
+        let source = self.decode(raw, matched)?;
+        if source.reconciles_inventory() {
+            Some(source)
+        } else {
+            debug!(?source, "HID++ notification is not an inventory change");
+            None
+        }
+    }
+
     fn decode(&self, raw: HidppMessage, matched: bool) -> Option<HidppEventSource> {
         if matched {
             return None;
         }
 
-        let receiver_connection = match self.protocol {
-            Some(ReceiverProtocol::Bolt) => matches!(
-                bolt::decode_notification(&v10::Message::from(raw)),
-                Some(bolt::Event::DeviceConnection(_))
-            ),
-            Some(ReceiverProtocol::Unifying) => matches!(
-                unifying::decode_notification(&v10::Message::from(raw)),
-                Some(unifying::Event::DeviceConnection(_))
-            ),
-            None => false,
-        };
-        if receiver_connection {
+        if let Some(link) = slot_link(self.protocol, raw) {
             if self.receiver_snapshot_depth.load(Ordering::Acquire) != 0 {
                 return None;
             }
             // The slot connected or dropped between scans, which may never
-            // see it offline.
-            self.update_lock_keys(
-                v10::Message::from(raw).header().device_index,
-                LockKeyState::forget,
-            );
+            // see it offline. Only a live link is worth a paint ahead of the
+            // probe: an offline slot stays dark until a key brings it up.
+            self.update_lock_keys(link.index, LockKeyState::forget);
+            if link.online {
+                self.notifier.notify_rgb_link(RgbLinkNotice {
+                    channel: self.channel.clone(),
+                    slot: link.index,
+                    wpid: link.wpid,
+                });
+            }
             return Some(HidppEventSource::ReceiverConnection);
         }
 
@@ -777,6 +901,7 @@ impl ChannelEventSubscriptions {
     ) -> Self {
         let state = Arc::new(SubscriptionState {
             protocol,
+            channel: Arc::downgrade(channel),
             devices: RwLock::new(Vec::new()),
             receiver_snapshot_depth: AtomicUsize::new(0),
             notifier,
@@ -784,7 +909,7 @@ impl ChannelEventSubscriptions {
         let listener = channel.add_msg_listener_guarded({
             let state = Arc::clone(&state);
             move |raw, matched| {
-                if let Some(source) = state.decode(raw, matched) {
+                if let Some(source) = state.reconciliation_request(raw, matched) {
                     state.notifier.notify(source);
                 }
             }
@@ -824,6 +949,7 @@ mod tests {
         let (notifier, _receiver) = event_channel();
         Arc::new(SubscriptionState {
             protocol,
+            channel: Weak::new(),
             devices: RwLock::new(Vec::new()),
             receiver_snapshot_depth: AtomicUsize::new(0),
             notifier,
@@ -871,6 +997,73 @@ mod tests {
         );
         state.receiver_snapshot_depth.store(1, Ordering::Release);
         assert_eq!(state.decode(raw, false), None);
+    }
+
+    fn connection(device_index: u8, info: u8) -> HidppMessage {
+        v10::Message::Short(
+            v10::MessageHeader {
+                device_index,
+                sub_id: 0x41,
+            },
+            [0, info, 0x34, 0x12],
+        )
+        .into()
+    }
+
+    #[test]
+    fn an_online_slot_is_queued_for_an_immediate_repaint() {
+        let (notifier, mut receiver) = event_channel();
+        let state = Arc::new(SubscriptionState {
+            protocol: Some(ReceiverProtocol::Unifying),
+            channel: Weak::new(),
+            devices: RwLock::new(Vec::new()),
+            receiver_snapshot_depth: AtomicUsize::new(0),
+            notifier,
+        });
+        assert_eq!(
+            state.decode(connection(2, 0x02), false),
+            Some(HidppEventSource::ReceiverConnection)
+        );
+        let mut links = receiver.take_rgb_links();
+        let notice = links.try_recv().expect("online slot");
+        assert_eq!(notice.slot, 2);
+        assert_eq!(notice.wpid, 0x1234);
+    }
+
+    #[test]
+    fn an_offline_slot_is_not_queued_for_an_immediate_repaint() {
+        let (notifier, mut receiver) = event_channel();
+        let state = Arc::new(SubscriptionState {
+            protocol: Some(ReceiverProtocol::Unifying),
+            channel: Weak::new(),
+            devices: RwLock::new(Vec::new()),
+            receiver_snapshot_depth: AtomicUsize::new(0),
+            notifier,
+        });
+        // Bit 6 set: the slot is reported, the link is down.
+        assert_eq!(
+            state.decode(connection(2, 0x42), false),
+            Some(HidppEventSource::ReceiverConnection)
+        );
+        let mut links = receiver.take_rgb_links();
+        links.try_recv().expect_err("offline slot is not a resume");
+    }
+
+    #[test]
+    fn a_receiver_snapshot_does_not_queue_an_immediate_repaint() {
+        let (notifier, mut receiver) = event_channel();
+        let state = Arc::new(SubscriptionState {
+            protocol: Some(ReceiverProtocol::Unifying),
+            channel: Weak::new(),
+            devices: RwLock::new(Vec::new()),
+            receiver_snapshot_depth: AtomicUsize::new(1),
+            notifier,
+        });
+        assert_eq!(state.decode(connection(2, 0x02), false), None);
+        let mut links = receiver.take_rgb_links();
+        links
+            .try_recv()
+            .expect_err("a snapshot rebroadcast is not a resume");
     }
 
     #[test]
@@ -1230,11 +1423,12 @@ mod tests {
     }
 
     /// The mode-shift button switching the wheel between ratchet and
-    /// free-spin sends a `0x2121` ratchet-switch broadcast. It bumps the
-    /// revision, so a client re-reads SmartShift. A movement report on the
-    /// same index is input, not a setting.
+    /// free-spin sends a `0x2121` ratchet-switch broadcast. It is recognized
+    /// and then dropped: it is not a presence change, it does not move the
+    /// settings revision, and a burst of them does not enqueue a
+    /// reconciliation. A movement report on the same index is input.
     #[test]
-    fn a_wheel_ratchet_switch_bumps_the_revision() {
+    fn a_wheel_ratchet_switch_does_not_reconcile() {
         let mouse = EventFeatureIndices::from_feature_ids(&[0x0001, 0x0003, 0x2121]);
         assert_eq!(mouse.hires_wheel, Some(3));
         let state = state(Some(ReceiverProtocol::Bolt));
@@ -1261,7 +1455,15 @@ mod tests {
             state.decode(ratchet, false),
             Some(HidppEventSource::HiResWheelRatchet)
         );
-        assert_eq!(handle.settings_revision(1), 2);
+        assert!(!HidppEventSource::HiResWheelRatchet.reconciles_inventory());
+        // A scripted burst, the shape a mouse emits while a probe pokes it.
+        // None of them may ask for a reconciliation or look like a setting
+        // the next scan has to republish.
+        for _ in 0..6 {
+            assert_eq!(state.reconciliation_request(freespin, false), None);
+            assert_eq!(state.reconciliation_request(ratchet, false), None);
+        }
+        assert_eq!(handle.settings_revision(1), 0);
 
         // Low resolution, 1 period, deltaV = -1.
         let mut movement = [0; 16];
@@ -1276,7 +1478,9 @@ mod tests {
             state.decode(v20::Message::Long(header(1, 0xd), payload).into(), false),
             None
         );
-        assert_eq!(handle.settings_revision(1), 2);
+        assert_eq!(handle.settings_revision(1), 0);
+        // A real presence change on the same device still reconciles.
+        assert!(HidppEventSource::ReceiverConnection.reconciles_inventory());
     }
 
     #[test]
@@ -1445,6 +1649,7 @@ mod tests {
         let (notifier, receiver) = event_channel();
         let state = Arc::new(SubscriptionState {
             protocol: Some(ReceiverProtocol::Bolt),
+            channel: Weak::new(),
             devices: RwLock::new(Vec::new()),
             receiver_snapshot_depth: AtomicUsize::new(0),
             notifier,
@@ -1523,6 +1728,7 @@ mod tests {
         let (notifier, mut receiver) = event_channel();
         let state = Arc::new(SubscriptionState {
             protocol: Some(ReceiverProtocol::Bolt),
+            channel: Weak::new(),
             devices: RwLock::new(Vec::new()),
             receiver_snapshot_depth: AtomicUsize::new(0),
             notifier,

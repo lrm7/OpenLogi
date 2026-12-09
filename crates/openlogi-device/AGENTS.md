@@ -31,8 +31,12 @@ owns the layer. `crates/openlogi-hid/AGENTS.md` points back here.
   gates.
 - The Agent's persistent enumerator is event-first: OS hotplug and HID++ lifecycle
   notifications are identity-free hints that request authoritative full
-  re-enumeration. A named low-frequency recovery scan covers missed/unsupported events
-  and non-broadcast battery features. Cache/ledger grace keeps sleeping or briefly
+  re-enumeration. A named low-frequency recovery scan covers missed events, but it
+  does not address a device that is already online: a ping, feature walk, battery
+  read, or arrival trigger resets an RGB keyboard's idle timer. It probes an
+  offline or unknown slot, or a node whose last check failed or whose channel was
+  replaced. Battery changes come from the battery event's own reconciliation.
+  Cache/ledger grace keeps sleeping or briefly
   unreachable devices visible. Changes to probing must preserve last-good replay,
   bounded repair, and channel retirement/reopen ordering — run the inventory/watcher
   tests and cover event bursts or loss, partial failure, and recovery, not just clean

@@ -9,7 +9,7 @@ use hidpp::{
     channel::HidppChannel,
     receiver::{self, Receiver},
 };
-use openlogi_core::device::DeviceInventory;
+use openlogi_core::device::{DeviceInventory, PairedDevice};
 use tokio::time::timeout;
 use tracing::warn;
 
@@ -237,6 +237,22 @@ impl ProbeTimeouts {
     };
 }
 
+/// How a pass may address a device that is already online.
+///
+/// A recovery scan uses [`Self::Spare`]. `trigger_device_arrival`, a feature
+/// ping, and a battery read all reset the firmware idle timer on an RGB
+/// keyboard, so a device this pass already knows is online is republished
+/// from the last snapshot and not addressed. Offline and unknown slots are
+/// still probed. Every other pass uses [`Self::Probe`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OnlineContact {
+    /// Talk to the device: feature walk or battery refresh, as the cache says.
+    Probe,
+    /// Leave a known-online device alone. Bolt also skips the arrival trigger,
+    /// which wakes every paired device on the receiver.
+    Spare,
+}
+
 /// What every probe of one pass shares: the cache it reads, the pass's
 /// clock, the event sink, and the timeouts it runs under.
 #[derive(Clone, Copy)]
@@ -245,6 +261,16 @@ pub(super) struct PassContext<'a> {
     pub(super) now: Instant,
     pub(super) subscriptions: Option<&'a EventSubscriptionHandle>,
     pub(super) timeouts: &'a ProbeTimeouts,
+    pub(super) contact: OnlineContact,
+    /// Devices this pass already knows are online, keyed by slot. Empty unless
+    /// [`OnlineContact::Spare`].
+    pub(super) spared: &'a HashMap<u8, PairedDevice>,
+}
+
+/// No known-online device to leave alone. Shared by full probes and tests.
+pub(super) fn no_spared() -> &'static HashMap<u8, PairedDevice> {
+    static EMPTY: std::sync::OnceLock<HashMap<u8, PairedDevice>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(HashMap::new)
 }
 
 impl PassContext<'_> {

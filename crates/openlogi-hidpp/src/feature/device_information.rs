@@ -4,6 +4,8 @@
 #[cfg(test)]
 mod tests;
 
+use std::time::Duration;
+
 use num_enum::{FromPrimitive, IntoPrimitive};
 use openlogi_hidpp_derive::Feature;
 
@@ -50,23 +52,43 @@ pub struct DeviceInformationFeature {
     endpoint: FeatureEndpoint,
 }
 
+fn device_information(payload: &[u8]) -> DeviceInformation {
+    DeviceInformation {
+        entity_count: payload[0],
+        unit_id: [payload[1], payload[2], payload[3], payload[4]],
+        transport: DeviceTransport::from_bits_retain(payload[6]),
+        model_id: [
+            u16::from_be_bytes([payload[7], payload[8]]),
+            u16::from_be_bytes([payload[9], payload[10]]),
+            u16::from_be_bytes([payload[11], payload[12]]),
+        ],
+        extended_model_id: payload[13],
+        capabilities: DeviceInformationCapabilities::from(payload[14]),
+    }
+}
+
 impl DeviceInformationFeature {
     /// Retrieves general information about the device and its capabilities.
     pub async fn get_device_info(&self) -> Result<DeviceInformation, Hidpp20Error> {
         let payload = self.endpoint.call(0, [0; 3]).await?.extend_payload();
+        Ok(device_information(&payload))
+    }
 
-        Ok(DeviceInformation {
-            entity_count: payload[0],
-            unit_id: [payload[1], payload[2], payload[3], payload[4]],
-            transport: DeviceTransport::from_bits_retain(payload[6]),
-            model_id: [
-                u16::from_be_bytes([payload[7], payload[8]]),
-                u16::from_be_bytes([payload[9], payload[10]]),
-                u16::from_be_bytes([payload[11], payload[12]]),
-            ],
-            extended_model_id: payload[13],
-            capabilities: DeviceInformationCapabilities::from(payload[14]),
-        })
+    /// [`Self::get_device_info`] bounded by `timeout`.
+    ///
+    /// One read. A caller that is about to give up uses this so a silent
+    /// device does not keep the request header for the channel's default
+    /// budget.
+    pub async fn get_device_info_within(
+        &self,
+        timeout: Duration,
+    ) -> Result<DeviceInformation, Hidpp20Error> {
+        let payload = self
+            .endpoint
+            .call_within(0, [0; 3], timeout)
+            .await?
+            .extend_payload();
+        Ok(device_information(&payload))
     }
 
     /// Retrieves information about the firmware of a specific entity,

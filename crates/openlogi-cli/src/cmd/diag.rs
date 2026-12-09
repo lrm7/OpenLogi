@@ -14,6 +14,7 @@ use openlogi_core::device::DeviceInventory;
 use openlogi_hid::{DeviceRoute, dump_features};
 
 pub mod battery;
+pub mod brightness;
 pub mod controls;
 pub mod dpi;
 pub mod features;
@@ -23,6 +24,8 @@ pub mod lighting;
 pub mod mouse_buttons;
 pub mod onboard;
 pub mod pointer_speed;
+pub mod rgb_events;
+pub mod rgb_power;
 pub mod sidetone;
 pub mod smartshift;
 pub mod wheel;
@@ -44,6 +47,12 @@ pub enum DiagCmd {
     Smartshift(smartshift::SmartshiftArgs),
     /// Set an online RGB device to a solid colour (e.g. `ff0000` for red).
     Lighting(lighting::LightingArgs),
+    /// Read or set HID++ 0x8040 brightness.
+    Brightness(brightness::BrightnessArgs),
+    /// Read or set the live 0x8071 idle and sleep timeouts.
+    RgbPower(rgb_power::RgbPowerArgs),
+    /// Claim 0x8071, paint one volatile static, and print unsolicited frames.
+    RgbEvents(rgb_events::RgbEventsArgs),
     /// Read or set the HID++ 0x2121 wheel reporting resolution.
     Wheel(wheel::WheelArgs),
     /// Read 0x2205 pointer scaling → write a test value → read back → restore.
@@ -75,6 +84,9 @@ impl DiagCmd {
             Self::Dpi(args) => dpi::run(args).await,
             Self::Smartshift(args) => smartshift::run(args).await,
             Self::Lighting(args) => lighting::run(args).await,
+            Self::Brightness(args) => brightness::run(args).await,
+            Self::RgbPower(args) => rgb_power::run(args).await,
+            Self::RgbEvents(args) => rgb_events::run(args).await,
             Self::Wheel(args) => wheel::run(args).await,
             Self::PointerSpeed(args) => pointer_speed::run(args).await,
             Self::Onboard(args) => onboard::run(args).await,

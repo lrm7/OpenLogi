@@ -273,6 +273,14 @@ impl ArmedCapture for GestureCapture {
     const NAME: &'static str = "control";
     const LIVENESS: Liveness = Liveness::Watched;
 
+    fn liveness(&self) -> Liveness {
+        if self.armed.captures_input() {
+            Liveness::Watched
+        } else {
+            Liveness::Unwatched
+        }
+    }
+
     fn log_active(&self, device_index: u8, wake_rearm: bool) {
         let armed = &self.armed;
         info!(

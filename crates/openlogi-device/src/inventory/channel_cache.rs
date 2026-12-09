@@ -168,6 +168,18 @@ impl<Node: Eq + Hash + Clone, Channel> ChannelCache<Node, Channel> {
         }
     }
 
+    /// Whether a node is between channels: retired and draining, or waiting
+    /// to be reopened. Recovery must probe that node instead of trusting the
+    /// last snapshot.
+    pub(super) fn has_retiring(&self) -> bool {
+        self.channels.values().any(|state| {
+            matches!(
+                state,
+                ChannelState::Retiring(..) | ChannelState::AwaitingReopen
+            )
+        })
+    }
+
     /// Whether the latest pass opened a replacement no published snapshot
     /// observed.
     pub(super) fn has_replacement(&self) -> bool {

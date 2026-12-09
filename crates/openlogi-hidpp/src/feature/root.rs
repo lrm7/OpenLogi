@@ -2,6 +2,7 @@
 //! default.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::{CreatableFeature, Feature, FeatureEndpoint, FeatureType};
 use crate::{channel::HidppChannel, protocol::v20::Hidpp20Error};
@@ -30,6 +31,17 @@ impl CreatableFeature for RootFeature {
 }
 
 impl Feature for RootFeature {}
+
+fn feature_information(payload: &[u8]) -> Option<FeatureInformation> {
+    if payload[0] == 0 {
+        return None;
+    }
+    Some(FeatureInformation {
+        index: payload[0],
+        typ: FeatureType::from_bits_retain(payload[1]),
+        version: payload[2],
+    })
+}
 
 impl RootFeature {
     /// Retrieves information about a specific feature ID, including its index
@@ -67,16 +79,25 @@ impl RootFeature {
                 self.endpoint.call_write_through(0, args).await
             }
         }?;
-        let payload = response.extend_payload();
-        if payload[0] == 0 {
-            return Ok(None);
-        }
+        Ok(feature_information(&response.extend_payload()))
+    }
 
-        Ok(Some(FeatureInformation {
-            index: payload[0],
-            typ: FeatureType::from_bits_retain(payload[1]),
-            version: payload[2],
-        }))
+    /// [`Self::get_feature`] bounded by `timeout`.
+    ///
+    /// One lookup. A caller that is about to give up uses this so a silent
+    /// device does not keep the request header for the channel's default
+    /// budget.
+    pub async fn get_feature_within(
+        &self,
+        id: u16,
+        timeout: Duration,
+    ) -> Result<Option<FeatureInformation>, Hidpp20Error> {
+        let [id_hi, id_lo] = id.to_be_bytes();
+        let response = self
+            .endpoint
+            .call_within(0, [id_hi, id_lo, 0], timeout)
+            .await?;
+        Ok(feature_information(&response.extend_payload()))
     }
 
     /// Pings the device with an arbitrary data byte. The device will respond
