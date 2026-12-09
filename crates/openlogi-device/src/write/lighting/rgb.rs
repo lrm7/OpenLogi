@@ -63,6 +63,15 @@ impl RgbControlLease {
     pub fn feature_index(self) -> u8 {
         self.feature_index
     }
+
+    /// The software-control flags the device had before this claim.
+    #[must_use]
+    pub fn previous(self) -> crate::write::RgbClaimBytes {
+        crate::write::RgbClaimBytes {
+            control: self.control.bits(),
+            events: self.events.bits(),
+        }
+    }
 }
 
 /// The `0x8071` effect engine and the Static effect each cluster offers,
@@ -263,18 +272,16 @@ impl RgbEngine {
             .await?;
         scope.check()?;
         let fresh = !previous.control.contains(SwControlFlags::ALL_CLUSTERS);
-        // Activity notifications are independent of power-mode control. Asking
-        // for them lets a host repaint when the keyboard wakes. `POWER_MODES`
-        // stays with the firmware, which keeps applying the idle and sleep
-        // timeouts itself.
-        let events = previous.events
-            | EventsNotificationFlags::USER_ACTIVITY
-            | EventsNotificationFlags::NO_USER_ACTIVITY_TIMEOUT;
+        // With the host holding power modes the firmware only notifies. The
+        // active claim asks for the idle notice. The wake listener switches
+        // the events byte when that notice arrives, and restores `previous`
+        // on the way out.
+        let control = crate::write::claimed_control(previous.control);
+        let events = crate::write::active_events();
 
         // Recovery is owed from BEFORE sending the claim: losing its reply does
         // not mean firmware ignored it. The owner retains this future until all
         // submitted native writes and any compensation finish; no async Drop task.
-        let control = previous.control | SwControlFlags::ALL_CLUSTERS;
         info!(
             feature = "0x8071",
             function = "set_sw_control",
@@ -508,7 +515,6 @@ impl RgbEngine {
         // lands. On a fresh claim that write can be ignored, the same way the
         // first per-key frame can, so it is sent again. Control was already
         // held: one write is enough. The repeat is the same volatile effect.
-        // `POWER_MODES` stays with the firmware.
         self.under_control(index, scope, async |fresh| {
             self.write_effects(&writes, scope).await?;
             if fresh {
@@ -523,6 +529,30 @@ impl RgbEngine {
         })
         .await
         .map(Some)
+    }
+
+    /// Repaint without touching software control. The caller already holds the
+    /// claim. `fallback` colours a Static effect when no cluster lists the
+    /// animation.
+    pub(super) async fn repaint_held(
+        &self,
+        lighting: &super::HostLighting,
+        fallback: Option<Rgb>,
+        scope: &WriteScope<impl Fn() -> bool, impl Fn() -> bool>,
+    ) -> Result<(), WriteError> {
+        match lighting {
+            super::HostLighting::HandBack => Ok(()),
+            super::HostLighting::Paint(color) => self.paint_statics(*color, scope).await,
+            super::HostLighting::Animate(animation) => {
+                if let Some(writes) = self.plan(animation) {
+                    self.write_effects(&writes, scope).await
+                } else if let Some(color) = fallback {
+                    self.paint_statics(color, scope).await
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     async fn write_effects(

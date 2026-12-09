@@ -13,38 +13,57 @@ especificação não fecham o formato de um parâmetro, o plano pede uma leitura
 não um chute.
 
 O que já está no agente é o interruptor `lighting.enabled = false`, os efeitos
-voláteis `0x8071` da seção 1 (sem a UI), o repintar ao acordar, o brilho
-`0x8040`, os timeouts ao vivo e as linhas da tabela marcadas «Tem».
+voláteis `0x8071` da seção 1 (sem a UI), o idle e o sleep feitos pelo host, o
+brilho `0x8040`, os timeouts ao vivo e as linhas da tabela marcadas «Tem».
 O resto deste ficheiro é plano.
 
 ## Premissa corrigida
 
 O teste do `5cca2df` no G915 X deixou o ping e a varredura quietos, e o
-teclado mesmo assim não escureceu. Depois do claim, nenhum quadro `0x8071`
-não solicitado chegou.
+teclado mesmo assim não escureceu. O claim era controle `01` e eventos `06`,
+sem `POWER_MODES`. Depois dele, nenhum quadro `0x8071` não solicitado chegou.
 
 Com o host no controle, quem faz idle e sleep é o host. O firmware só avisa
-que ficou parado (função 1, primeiro byte do payload `0`) e que voltou a ter
-actividade (primeiro byte `1`). Quem escurece, numa rampa até 50%, e quem
-apaga, com a função 8 `01 03 00` depois de sleep menos idle segundos, é o
-host. Ao chegar o tipo 1, o host manda a função 8 `01 01 00` e repinta.
+que ficou parado (função 1, `sw=0`, primeiro byte `0`, o resto a zero) e,
+quando os eventos pedem, que houve actividade (primeiro byte `1`). Quem
+escurece, numa rampa volátil até 50% do brilho configurado, e quem apaga, com
+a função 8 `01 03 00` depois de `max(sleep − idle, 0)` segundos lidos da
+função 7, é o host. Ao chegar o tipo 1, o host manda a função 8 `01 01 00`,
+repinta o efeito do utilizador e volta os eventos a `04`. Não há plano B se
+a tecla, com eventos `02`, não produzir o tipo 1.
 
-O claim que produz esses avisos é a função 5 `01 03 04`: controle `03`
-(`ALL_CLUSTERS|POWER_MODES`) e eventos `04` (aviso de sem actividade). Durante
-o idle o host troca para `01 03 02`, o aviso de actividade. Para largar, manda
-`01 00 00`. O claim do agente hoje continua `control=01` e `events=06`. Esta
-fase não muda o agente e não manda `0x8101`.
+O claim do agente é a função 5 com controle `anterior | ALL_CLUSTERS |
+POWER_MODES` e eventos `04`. No idle troca só o byte de eventos para `02`.
+Ao sair, se a luz estiver apagada manda `01 01 00` e depois repõe o claim
+anterior, também se o processo largar o guarda. Não escreve a função 7, não
+chama `set_nv_config`, não grava EEPROM e não manda `0x8101`.
 
 `openlogi diag rgb-events` só observa. Lê `get_sw_control` e
 `get_power_mode_config`, grava o claim pedido, pinta uma vez um Static
 volátil em cada cluster que o lista (`RgbPersistence::VOLATILE`,
 `FullPower`) e, durante N segundos, imprime cada quadro `0x8071` não
-solicitado: função, software id, primeiro byte e payload. No fim, e também
-no Ctrl-C, repõe o claim lido e imprime `get_power_mode`. Não escreve a
-função 7, não chama `set_nv_config` e não grava EEPROM.
+solicitado: função, software id, primeiro byte e payload. No fim, no Ctrl-C,
+e ao largar o comando, repõe o claim lido e imprime `get_power_mode`. Não
+escreve a função 7, não chama `set_nv_config` e não grava EEPROM.
 
-A matriz, no teclado, com 90 s sem tocar e depois um toque. Não foi corrida
-nesta entrega:
+A matriz foi corrida neste G915 X, com o snapshot `00/00`, idle 60 s, sleep
+300 s e flags `0x0000`. Cada aviso chegou em rajada, com recuo de cerca de
+30/60/125/250/500/1000/2000 ms: 8 quadros para o tipo `00`, 5 para o tipo
+`01`. O idle conta desde a última tecla antes do claim. Todos os quadros
+foram `fn=1 sw=0`, primeiro byte o tipo e o resto zero.
+
+| | controle | eventos | o que o teclado fez |
+|---|---|---|---|
+| A | `01` | `06` | nenhum quadro. Power mode full no fim |
+| B | `03` | `06` | 5 quadros tipo `01` logo após o claim e 8 do tipo `00` cerca de 38 s depois. Uma tecla depois do `00` não produziu tipo `01`. Power full |
+| C | `03` | `04` | 8 quadros tipo `00` cerca de 35 s depois. Nenhum tipo `01`, nem no claim nem na tecla. Power full |
+| D | `01` | `04` | nenhum quadro. O firmware apagou sozinho, sem escurecer, acendeu com Shift e terminou em power-save `0x02` |
+
+`POWER_MODES` (o bit de controle `0x02`) é obrigatório para os avisos. O bit
+`0x02` dos eventos é o que liga o aviso de actividade. Sem `POWER_MODES` o
+firmware apaga por conta própria e não avisa. Com `POWER_MODES`, depois do
+tipo `00` o host tem de passar os eventos a `02`, porque o firmware não
+anuncia a tecla sozinho. B e C ficaram em power full: quem apaga é o host.
 
 | | controle | eventos | comando |
 |---|---|---|---|
@@ -183,7 +202,7 @@ transient; no G915 X (`0x03`) é recusado, para não gravar o valor.
 | PR | O que é | Relação |
 |---|---|---|
 | [#2023](https://github.com/AprilNEA/OpenLogi/pull/2023) | Respiração e ciclo em `0x8070`, volátil, por zona | Outro motor. O G915 X não tem `0x8070`. Não reutilizar ids nem offsets. Se os dois existirem no mesmo binário, o agente escolhe `0x8070` só quando o aparelho o tem (a ordem Auto de hoje) e `0x8071` quando não. |
-| [#2751](https://github.com/AprilNEA/OpenLogi/pull/2751) | Com `0x8071` seguro, acordar e repintar depois do idle | Este fork faz o repaint sem `POWER_MODES`, e reaplica o efeito configurado (ou devolve o onboard). O listener só existe enquanto o lease está activo. `enabled = false` não tem lease e não pinta. |
+| [#2751](https://github.com/AprilNEA/OpenLogi/pull/2751) | Com `0x8071` seguro, acordar e repintar depois do idle | Este fork toma `POWER_MODES`, pede o aviso de parado e faz a rampa e o apagar no host. O listener só existe enquanto o lease está activo. `enabled = false` não tem lease e não pinta. |
 | [#2582](https://github.com/AprilNEA/OpenLogi/pull/2582) (issue [#2581](https://github.com/AprilNEA/OpenLogi/issues/2581)) | `openlogi api lighting` grava o interruptor, a cor e o brilho | `--set off` passa a largar o onboard (este PR), não a pintar preto. Não acrescentar `effect` a esse protocolo. |
 
 ## 2. Tabela de paridade
@@ -199,7 +218,7 @@ usado pelo agente.
 | Brilho no host (escala a cor) | nenhum HID++; é o campo `brightness` | Tem. `lighting_rgb` | feito | nenhum |
 | Breathe, Cycle, Wave, Ripple, Disabled por zona | `0x8071` ids `0x0a`, `0x15`, `0x16`, `0x17`, `0x00` | Tem, volátil. `RgbEngine::apply_animation` escreve o índice que `getEffectInfo` listou. Sem UI | feito | baixo: RAM. Não usar `NON_VOLATILE` |
 | Efeito gravado no teclado (o que volta com LED Control falso) | `0x8071` persistência NV / `get_onboard_effect_info` | Mostra, com `effect = "onboard"` ou `enabled = false`. Não edita o gravado | médio para ler, grande para gravar | alto: EEPROM |
-| Idle effect | `0x8071` função 8 no host, mais o aviso da função 1 | Não tem no agente. Com o host no controle, idle e sleep são dele; a fase 0 só observa com `diag rgb-events` | médio | médio |
+| Idle effect | `0x8071` função 8 no host, mais o aviso da função 1 | Tem. No tipo `00` o agente pede eventos `02`, faz a rampa volátil até 50% e, passado `max(sleep − idle, 0)`, manda a função 8 `01 03 00`. No tipo `01` manda `01 01 00` e repinta. Sem `set_nv_config` e sem escrever a função 7 | feito | baixo: RAM e power mode volátil |
 | Idle timeout / Sleep timeout | `0x8071` `get/set_power_mode_config` | Tem, config ao vivo. `set_rgb_power_timeouts_on` lê as flags e escreve só os dois segundos. Sem `set_nv_config` | feito | baixo: RAM. No G915 X lido em 08/12: 60 s e 300 s, flags 0 |
 | Luz por tecla | `0x8081` | Parcial: cor única em todas as zonas. `PerKeyV2Target::paint` em `write/lighting.rs` | grande (mapa de teclas + UI) | médio: exige o lease `0x8071`, senão o firmware tapa o quadro. Não gravar o quadro |
 | Brilho de hardware (lido: 25 ao vivo) | `0x8040` | Leitura sim. Escrita só se `TRANSIENT` estiver no byte de capabilities. No G915 X (`0x03`) `set_hardware_brightness_on` recusa e não chama a função 2 | feito para ler; escrita bloqueada neste aparelho | baixo: não grava. Não há caminho volátil na função 2 |
@@ -224,7 +243,7 @@ Cada um cabe numa revisão. Nenhum grava EEPROM salvo o que diz «gravar».
 1. **Feito neste PR.** `lighting.enabled = false` larga o `0x8071` e não pinta preto, na hora e na reconexão. Leases de outros routes ficam.
 2. **Leitura.** `openlogi diag` imprime clusters, `effect_id`, capabilities, sw control, power-mode config e brilho `0x8040`, sem `set*`. Confirma os parâmetros do Wave/Ripple no aparelho real.
 3. **Feito.** Efeitos voláteis `0x8071`: schema da seção 1, CLI, escrita RAM, reaplicar na reconexão. Sem UI. `enabled = false` continua a largar o lease. Sem `0x8070`.
-4. **Feito o repintar, por refazer o idle.** O claim do agente pede as notificações de actividade e não toma `POWER_MODES`. No `5cca2df` o teclado não escureceu e não mandou quadro nenhum. A premissa corrigida no topo diz que, com o host no controle, quem escurece e quem apaga é o host. O agente ainda não faz isso. `diag rgb-events` é a leitura para a matriz A–D.
+4. **Feito.** Com o host no controle, o agente faz o idle e o sleep. O claim pede `POWER_MODES` e o aviso de parado. A matriz A–D no topo é a prova: sem esse bit não há aviso, e depois do tipo `00` o host tem de pedir o aviso de actividade. A rampa é volátil. A função 7 só é lida.
 5. **Feito como leitura.** Brilho `0x8040` separado do scale do host. O intervalo vem de `get_info`. Sem `set_nv_config`. Neste aparelho o byte de capabilities é `0x03` (brilho de hardware e eventos, sem transient). A função 2 não tem flag volátil, por isso `--set` fica bloqueado e o valor gravado não muda.
 6. **Feito.** Timeouts de idle e sleep via `set_power_mode_config`, ao vivo, com as flags devolvidas como foram lidas. `0` é recusado; `65535` é nunca. `persist = true` continua fora: não há escrita NV.
 7. **Quadro `0x8081` por tecla**, por baixo do lease, volátil. O efeito de zona e o quadro não se pisam: o efeito `static` é a base, como `apply_per_key` já faz para a cor única.

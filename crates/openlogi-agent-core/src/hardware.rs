@@ -196,11 +196,12 @@ fn authoritative_channel(
 /// an absent device or failed release is logged, never allowed to hold up
 /// the exit.
 pub(crate) async fn release_session_rgb_control(access: &DeviceAccess) {
-    rgb_wake::disarm_all();
     let settle = tokio::time::Instant::now() + RGB_SETTLE_BUDGET;
-    let jobs: Vec<_> = rgb_control::SESSION
-        .close(settle)
-        .await
+    let leases = rgb_control::SESSION.close(settle).await;
+    // The listener turns the lights back on while power modes are still
+    // claimed. The lease release below then writes the same flags.
+    rgb_wake::stop_all_for_release().await;
+    let jobs: Vec<_> = leases
         .into_iter()
         .filter_map(|(route, connection, lease)| {
             match access.op(&route).release_rgb_control(connection, lease) {
@@ -491,18 +492,10 @@ impl DeviceOp {
         self.apply_current_lighting()
     }
 
-    /// Apply the lighting [`rgb_wake::remember`] last stored for this route.
-    /// A wake calls this so it replays that request, including one that hands
-    /// control back, instead of an effect it copied earlier.
-    fn replay_lighting(self) -> Result<openlogi_hid::lighting::LightingJob, WriteError> {
-        self.apply_current_lighting()
-    }
-
     fn apply_current_lighting(self) -> Result<openlogi_hid::lighting::LightingJob, WriteError> {
         let turn = rgb_control::SESSION
             .begin(&self.route)
             .ok_or(WriteError::DeviceNotFound)?;
-        let wake_access = self.access.clone();
         let DeviceAccess {
             channel: capture,
             registry,
@@ -553,7 +546,6 @@ impl DeviceOp {
                             color: openlogi_core::color::Rgb::new(r, g, b),
                             animation: None,
                         },
-                        wake_access.clone(),
                         || cancel.is_cancelled(),
                         available,
                     )
@@ -569,7 +561,6 @@ impl DeviceOp {
                             color: animation.primary.color,
                             animation: Some(animation),
                         },
-                        wake_access,
                         || cancel.is_cancelled(),
                         available,
                     )
@@ -1846,17 +1837,18 @@ async fn record_lighting(
         openlogi_hid::write::RgbControlLease,
     >,
     write: openlogi_hid::write::LightingWrite,
-    access: DeviceAccess,
     cancelled: impl Fn() -> bool,
     available: impl Fn() -> bool,
 ) -> Result<(), WriteError> {
+    rgb_wake::stop_for_replace(route).await;
     let lease = write.apply_on(channel, cancelled, available).await?;
     if let Some(lease) = lease {
+        let previous = lease.previous();
         let feature_index = lease.feature_index();
         let current = turn.is_current();
         turn.record(route, channel.downgrade(), lease);
         if current {
-            rgb_wake::arm(route, channel, feature_index, access);
+            rgb_wake::arm(route, channel, feature_index, previous);
         }
     }
     Ok(())
@@ -1878,6 +1870,7 @@ async fn hand_back_lighting(
     cancelled: impl Fn() -> bool,
     available: impl Fn() -> bool,
 ) -> Result<(), WriteError> {
+    rgb_wake::stop_for_release(route).await;
     if let Some((binding, lease)) = rgb_control::SESSION.take_route(route) {
         let same_connection = binding.upgrade().is_some_and(|live| {
             registry.is_current(&live) && live.downgrade() == channel.downgrade()
@@ -1887,10 +1880,7 @@ async fn hand_back_lighting(
             {
                 // Released, or the lease names a device that no longer answers
                 // here. Do not clear control on, or paint, whoever replaced it.
-                Ok(()) | Err(WriteError::DeviceNotFound) => {
-                    rgb_wake::disarm(route);
-                    Ok(())
-                }
+                Ok(()) | Err(WriteError::DeviceNotFound) => Ok(()),
                 Err(error) => {
                     turn.record(route, binding, lease);
                     Err(error)
@@ -1898,7 +1888,6 @@ async fn hand_back_lighting(
             };
         }
     }
-    rgb_wake::disarm(route);
     openlogi_hid::write::apply_lighting_off(channel, cancelled, available).await
 }
 

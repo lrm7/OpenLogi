@@ -40,6 +40,7 @@ mod os_layout;
 mod pointer_scaling;
 mod report_rate;
 mod rgb_events;
+mod rgb_host;
 mod rgb_power;
 mod rgb_wake;
 mod sidetone;
@@ -87,11 +88,11 @@ pub use hires_wheel::{
 };
 pub use key_display::{KeyDisplay, KeyImageJpeg, key_display_for, write_key_image_on};
 pub use lighting::{
-    HostLighting, LightingMethod, LightingWrite, LitZone, RIPPLE_PERIOD_MAX, RIPPLE_PERIOD_MIN,
-    RgbAnimation, RgbClusterEffect, RgbControlLease, ZoneWalkStep, apply_lighting_off,
-    hand_back_keyboard_lighting, host_lighting, period_for_effect, release_rgb_control,
-    set_keyboard_color, set_keyboard_color_on, set_keyboard_color_with, set_keyboard_color_with_on,
-    walk_per_key_zones, walk_per_key_zones_on,
+    HeldRgbPaint, HostLighting, LightingMethod, LightingWrite, LitZone, RIPPLE_PERIOD_MAX,
+    RIPPLE_PERIOD_MIN, RgbAnimation, RgbClusterEffect, RgbControlLease, ZoneWalkStep,
+    apply_lighting_off, hand_back_keyboard_lighting, host_lighting, period_for_effect,
+    release_rgb_control, set_keyboard_color, set_keyboard_color_on, set_keyboard_color_with,
+    set_keyboard_color_with_on, walk_per_key_zones, walk_per_key_zones_on,
 };
 pub(crate) use litra::litra_capabilities;
 pub use litra::{
@@ -120,6 +121,11 @@ pub use report_rate::{
 pub use rgb_events::{
     RgbClaimBytes, RgbEventProbe, RgbFrame, RgbPowerModeRead, event_plan, restored_claim,
     rgb_unsolicited_frame, watch_rgb_events,
+};
+pub use rgb_host::{
+    DIM_PERCENT, DIM_RAMP, HostPhase, HostPower, HostStep, RgbHost, active_events, claimed_control,
+    claimed_control_bits, drive_rgb_guard, idle_events, released_sw_control, set_host_events_on,
+    set_rgb_power_mode_on, sleep_after_idle,
 };
 pub use rgb_power::{
     RgbPowerTimeouts, get_rgb_power_timeouts, get_rgb_power_timeouts_on, set_rgb_power_timeouts,

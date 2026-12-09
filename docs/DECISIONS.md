@@ -4,6 +4,43 @@ Durable "why we did it this way" records that are not obvious from the code.
 Add a dated entry when a non-obvious architectural or dependency decision is
 made or revisited.
 
+## 2026-12: With the host in control, the host dims and turns the lights off
+
+On a G915 X the firmware does not dim while software holds `0x8071` power
+modes. `openlogi diag rgb-events` (snapshot control/events `00/00`, idle 60 s,
+sleep 300 s, flags `0x0000`) showed four claims. Every unsolicited frame was
+function 1, software id 0, and the first payload byte was the whole notice.
+
+- **A, control `01` events `06`.** No frames. Power mode stayed full. This is
+  the claim the agent used to write, and it is why the keyboard never dimmed
+  after the ping and the recovery scan had already gone quiet.
+- **B, control `03` events `06`.** Five type `01` frames right after the
+  claim, then eight type `00` about 38 s later. A key after the type `00`
+  produced no type `01`. Power mode stayed full.
+- **C, control `03` events `04`.** Eight type `00` about 35 s later. No type
+  `01`, neither at the claim nor on a key. Power mode stayed full.
+- **D, control `01` events `04`.** No frames. The firmware turned the lights
+  off by itself, without dimming, lit them on Shift, and ended in power-save
+  `0x02`.
+
+The notices arrive as a burst with a backoff of about 30/60/125/250/500/1000/2000
+ms (eight frames for type `00`, five for type `01`). Idle is counted from the
+last key before the claim. `POWER_MODES` (control bit `0x02`) is what makes
+the firmware send the notices. Events bit `0x02` is what makes it send the
+activity notice. After type `00` the host has to ask for that notice; the
+firmware does not announce the next key on its own. With `POWER_MODES` held,
+the power mode stays full until the host sends function 8.
+
+The agent therefore claims `previous | ALL_CLUSTERS | POWER_MODES` with events
+`04`, switches events to `02` on one type `00`, ramps the current volatile
+effect to half the configured brightness, and sends function 8 `01 03 00`
+after `max(sleep − idle, 0)` seconds read from function 7. Type `01` sends
+`01 01 00`, repaints at full brightness, and returns events to `04`. There is
+no second plan if events `02` stays silent. Release sends `01 01 00` when the
+lights are off and then the previous claim, from a guard that runs on drop.
+Function 7 is not written. `set_nv_config` is not called. `0x8101` is not
+part of this.
+
 ## 2026-11: The virtual HID keyboard reports Apple's vendor ID
 
 The virtual keyboard first set no vendor or product ID, so both read as 0.

@@ -565,6 +565,64 @@ pub async fn walk_per_key_zones(
     .await
 }
 
+/// A probed `0x8071` engine used to repaint the user's effect while the
+/// claim stays where it is. Brightness is the host scale, written volatile.
+pub struct HeldRgbPaint {
+    engine: rgb::RgbEngine,
+    lighting: Lighting,
+}
+
+impl HeldRgbPaint {
+    /// Read the clusters once. `None` when the device has no effect engine.
+    pub async fn open(
+        shared: &SharedChannel,
+        lighting: Lighting,
+    ) -> Result<Option<Self>, WriteError> {
+        let scope = held_scope();
+        let Some(engine) = rgb::probe(shared.channel(), shared.device_index(), &scope).await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self { engine, lighting }))
+    }
+
+    /// The lighting this paint was opened with.
+    #[must_use]
+    pub fn source(&self) -> &Lighting {
+        &self.lighting
+    }
+
+    /// Repaint at `percent` of the configured brightness. `100` is the user's
+    /// effect. Does not call `set_sw_control`, function 7, or `set_nv_config`.
+    pub async fn paint(&self, percent: u8) -> Result<(), WriteError> {
+        let mut lighting = self.lighting.clone();
+        lighting.brightness = dimmed_brightness(self.lighting.brightness, percent);
+        let prepared = host_lighting(&lighting);
+        let fallback = lighting.scaled_color();
+        self.engine
+            .repaint_held(&prepared, fallback, &held_scope())
+            .await
+    }
+}
+
+fn held_scope() -> WriteScope<impl Fn() -> bool, impl Fn() -> bool> {
+    WriteScope {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        cancelled: || false,
+        available: || true,
+    }
+}
+
+/// `configured` scaled by `percent`. A non-zero result stays at least 1.
+fn dimmed_brightness(configured: u8, percent: u8) -> u8 {
+    let percent = percent.min(100);
+    if configured == 0 || percent == 0 {
+        return 0;
+    }
+    let scaled = u16::from(configured) * u16::from(percent) / 100;
+    u8::try_from(scaled.max(1)).unwrap_or(1)
+}
+
 /// [`walk_per_key_zones`] on an existing channel.
 pub async fn walk_per_key_zones_on(
     shared: &SharedChannel,

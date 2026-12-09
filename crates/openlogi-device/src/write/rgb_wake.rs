@@ -1,11 +1,9 @@
 //! `0x8071` user-activity notifications, used to repaint a volatile effect
 //! after the keyboard wakes.
 //!
-//! The listener does not take power-mode control. Firmware still applies the
-//! idle and sleep timeouts and emits these events when the host asked for
-//! them on the cluster claim. Effect-sync, cluster-changed, and the
-//! non-volatile sync are not a wake: a cluster-changed event is what our own
-//! write produces.
+//! Effect-sync, cluster-changed, and the non-volatile sync are not activity:
+//! a cluster-changed event is what our own write produces. The host idle
+//! cycle that reacts to these notices is [`crate::write::RgbHost`].
 
 use hidpp::protocol::v20;
 use tokio::sync::mpsc;

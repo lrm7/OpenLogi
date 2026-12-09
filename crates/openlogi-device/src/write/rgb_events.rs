@@ -1,10 +1,9 @@
 //! A one-shot `0x8071` observation for `openlogi diag rgb-events`.
 //!
-//! The agent is not this path. It still claims clusters without power-mode
-//! control and still filters activity notifications down to function 1. This
-//! module sets whatever claim the diagnostic asked for, paints one volatile
-//! Static, and reports every unmatched `0x8071` frame until the caller
-//! restores the claim it found.
+//! The agent is not this path. This module sets whatever claim the diagnostic
+//! asked for, paints one volatile Static, and reports every unmatched `0x8071`
+//! frame. [`RgbEventProbe::finish`] puts the snapshot back. Dropping the probe
+//! first does the same write, so a cancelled command still releases the claim.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -136,6 +135,8 @@ pub struct RgbEventProbe {
     feature: Arc<RgbEffectsFeature>,
     frames: mpsc::UnboundedReceiver<RgbFrame>,
     _listener: hidpp::channel::MessageListenerGuard,
+    /// Snapshot still owed. [`Self::finish`] and [`Drop`] both take it.
+    restore: Option<RgbClaimBytes>,
 }
 
 impl RgbEventProbe {
@@ -146,18 +147,40 @@ impl RgbEventProbe {
 
     /// Put the saved claim back and read the power mode. Does not write
     /// function 7 or non-volatile config.
-    pub async fn finish(self) -> Result<RgbPowerModeRead, WriteError> {
-        set_claim(
-            &self.feature,
-            event_plan(self.snapshot, self.snapshot).restore,
-        )
-        .await?;
+    pub async fn finish(mut self) -> Result<RgbPowerModeRead, WriteError> {
+        self.restore_claim().await?;
         let mode = self
             .feature
             .get_power_mode()
             .await
             .map_err(|error| classify_hidpp_error(error, HidppOperation::Lighting, FEATURE))?;
         Ok(mode_read(mode))
+    }
+
+    async fn restore_claim(&mut self) -> Result<(), WriteError> {
+        let Some(snapshot) = self.restore else {
+            return Ok(());
+        };
+        set_claim(&self.feature, snapshot).await?;
+        self.restore = None;
+        Ok(())
+    }
+}
+
+impl Drop for RgbEventProbe {
+    fn drop(&mut self) {
+        let Some(snapshot) = self.restore.take() else {
+            return;
+        };
+        let feature = Arc::clone(&self.feature);
+        super::rgb_host::drive_rgb_guard(
+            async move {
+                if let Err(error) = set_claim(&feature, snapshot).await {
+                    tracing::warn!(?error, "rgb-events claim restore failed");
+                }
+            },
+            false,
+        );
     }
 }
 
@@ -217,6 +240,7 @@ async fn watch_on_channel(
         sleep_s: config.no_activity_timeout_to_off,
         flags: config.flags,
         painted,
+        restore: Some(snapshot),
         feature,
         frames,
         _listener: listener,
@@ -541,5 +565,34 @@ mod tests {
         assert_eq!(keyboard.claims, [(0x03, 0x04), (0x01, 0x06)]);
         assert!(keyboard.paints.is_empty());
         assert_eq!(keyboard.sets, [0x05, 0x05]);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_probe_restores_the_snapshot() {
+        let keyboard = Arc::new(Mutex::new(Keyboard {
+            control: 0x81,
+            events: 0x06,
+            effect_id: 1,
+            claims: Vec::new(),
+            paints: Vec::new(),
+            sets: Vec::new(),
+        }));
+        let probe = open(
+            &keyboard,
+            RgbClaimBytes {
+                control: 0x03,
+                events: 0x04,
+            },
+        )
+        .await
+        .unwrap();
+        tokio::task::spawn_blocking(move || drop(probe))
+            .await
+            .unwrap();
+        let keyboard = keyboard.lock().unwrap();
+        assert_eq!(keyboard.claims, [(0x03, 0x04), (0x81, 0x06)]);
+        assert!(!keyboard.sets.contains(&0x03));
+        assert!(!keyboard.sets.contains(&0x07));
+        assert!(!keyboard.sets.contains(&0x08));
     }
 }

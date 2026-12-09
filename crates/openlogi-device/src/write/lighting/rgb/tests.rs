@@ -41,9 +41,8 @@ async fn device(
 // Nonzero pre-existing control/event flags catch restoring zero, clearing
 // unrelated bits on claim, or mistakenly treating the claim as the snapshot.
 const PREVIOUS: [u8; 3] = [1, 0x82, 0x45];
-/// `ALL_CLUSTERS` plus the two activity-notification bits. Not `POWER_MODES`
-/// (`0x02` in the control byte): the firmware keeps the idle and sleep timers.
-const CLAIM: [u8; 3] = [1, 0x83, 0x47];
+/// `ALL_CLUSTERS` and `POWER_MODES`, events `0x04` (the idle notice only).
+const CLAIM: [u8; 3] = [1, 0x83, 0x04];
 
 fn is_control(request: &[u8], payload: [u8; 3]) -> bool {
     request[2] == 8 && request[3] >> 4 == 5 && request[4..7] == payload
@@ -102,17 +101,13 @@ fn ripple_outside_2_to_200_ms_asks_the_device_for_its_period() {
 }
 
 #[test]
-fn claim_asks_for_activity_events_and_not_power_modes() {
-    // `PREVIOUS` already holds `POWER_MODES` (`0x02`) and the timeout
-    // notification. The claim adds cluster control and the missing activity
-    // bit, and does not take power modes on its own.
+fn claim_takes_power_modes_and_the_idle_notice() {
     assert_eq!(CLAIM[1] & !PREVIOUS[1], SwControlFlags::ALL_CLUSTERS.bits());
+    assert_ne!(CLAIM[1] & SwControlFlags::POWER_MODES.bits(), 0);
     assert_eq!(
-        CLAIM[1] & SwControlFlags::POWER_MODES.bits(),
-        PREVIOUS[1] & 0x02
+        CLAIM[2],
+        EventsNotificationFlags::NO_USER_ACTIVITY_TIMEOUT.bits()
     );
-    assert_eq!(CLAIM[2] & 0x06, 0x06, "both activity notifications");
-    assert_eq!(PREVIOUS[2] | 0x06, CLAIM[2]);
 }
 
 fn is_unit_id_read(request: &[u8]) -> bool {
