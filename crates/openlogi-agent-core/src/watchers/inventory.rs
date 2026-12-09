@@ -506,7 +506,11 @@ impl InventoryWorker {
                 }
             }
             ReconcileTrigger::HidEvent(source) => {
-                debug!(?source, "HID++ lifecycle event — reconciling inventory");
+                info!(
+                    reason = source.reconcile_reason(),
+                    ?source,
+                    "reconciling inventory"
+                );
                 tokio::time::sleep(HID_EVENT_SETTLE).await;
                 // The settle drain coalesces a burst into one reconciliation,
                 // but a `0x1d4b` reconnect broadcast anywhere in the burst
@@ -539,6 +543,12 @@ impl InventoryWorker {
     }
 
     async fn reconcile(&mut self, trigger: ReconcileTrigger) -> bool {
+        // Hid++ events log in `settle_trigger`, where the source is still in
+        // scope for the drain. Every other reason is logged here so a
+        // reconciliation always says why it ran.
+        if !matches!(trigger, ReconcileTrigger::HidEvent(_)) {
+            info!(reason = trigger.reason(), ?trigger, "reconciling inventory");
+        }
         // Recovery uses this instant: enumerate stamps `probed_at` from its own
         // start, and the cache stays fresh through `PROBE_CACHE_FRESHNESS`.
         // Repair retries use completion, or a pass longer than
@@ -631,6 +641,14 @@ impl InventoryWorker {
                     warn!("hotplug stream ended — recovery scan remains active");
                 },
                 Some(source) = self.hid_events.recv() => {
+                    if !source.reconciles_inventory() {
+                        debug!(
+                            reason = source.reconcile_reason(),
+                            ?source,
+                            "HID++ notification is not an inventory change"
+                        );
+                        continue;
+                    }
                     break ReconcileTrigger::HidEvent(source);
                 }
                 () = self.enumerator.dead_channel_reported() => {

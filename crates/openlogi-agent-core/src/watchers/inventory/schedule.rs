@@ -68,6 +68,22 @@ pub(super) enum ReconcileTrigger {
     RecoveryScan,
 }
 
+impl ReconcileTrigger {
+    /// The reason a log line should give for this reconciliation.
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::Initial => "initial inventory",
+            Self::RepairRetry => "repair a failed probe",
+            Self::DeadChannel => "capture reported a dead channel",
+            Self::HidEvent(source) => source.reconcile_reason(),
+            Self::Hotplug => "HID node set changed",
+            Self::SystemResume => "system resume",
+            Self::SettingsConfirmation => "confirm volatile settings",
+            Self::RecoveryScan => "recovery scan",
+        }
+    }
+}
+
 /// A deadline owned by the inventory worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DeadlinePurpose {

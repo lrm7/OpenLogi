@@ -127,6 +127,70 @@ async fn failed_confirmation_and_repairs_keep_delayed_work_until_recovery() {
     );
 }
 
+/// A burst of HiResWheel ratchet notifications is not a device arriving or
+/// leaving. The worker must keep waiting, and reconcile only when a real
+/// presence event follows.
+#[tokio::test]
+async fn hires_wheel_ratchet_notifications_do_not_reconcile() {
+    use super::schedule::{ReconcileTrigger, Schedule, WakeDetector};
+    use openlogi_hid::inventory::events::HidppEventSource;
+    use std::time::{Instant, SystemTime};
+
+    let backend = Arc::new(
+        ReplayBackend::new(
+            ReplayTopology {
+                nodes: vec![],
+                channels: vec![],
+            },
+            vec![],
+        )
+        .expect("empty replay topology"),
+    );
+    let (_signal, device_io) = device_io_channel();
+    let hardware = HardwareContext::injected(backend, device_io.clone());
+    let (events, _published) = tokio::sync::mpsc::unbounded_channel();
+    let (_refresh, refresh_requests) = tokio::sync::mpsc::channel(1);
+    let (_rescan, rescans) = tokio::sync::mpsc::channel(1);
+    let (notifier, hid_events) = openlogi_hid::inventory::events::event_channel();
+    let start = Instant::now();
+    let mut worker = super::InventoryWorker {
+        events,
+        refresh_requests,
+        rescans,
+        enumerator: hardware.enumerator(),
+        hardware,
+        state: super::WatchState::default(),
+        hotplug: None,
+        hid_events,
+        schedule: Schedule::new(start),
+        wake_detector: WakeDetector::new(SystemTime::now(), start),
+        device_io,
+        refresh_open: true,
+        rescans_open: true,
+    };
+    for _ in 0..6 {
+        notifier.emit_for_test(HidppEventSource::HiResWheelRatchet);
+    }
+    let waiting = tokio::time::timeout(Duration::from_millis(200), worker.next_trigger()).await;
+    assert!(
+        waiting.is_err(),
+        "ratchet notifications must not start a reconciliation"
+    );
+
+    notifier.emit_for_test(HidppEventSource::ReceiverConnection);
+    let trigger = tokio::time::timeout(Duration::from_secs(1), worker.next_trigger())
+        .await
+        .expect("a connection still reconciles");
+    assert_eq!(
+        trigger,
+        ReconcileTrigger::HidEvent(HidppEventSource::ReceiverConnection)
+    );
+    assert_eq!(
+        trigger.reason(),
+        "receiver device connected or disconnected"
+    );
+}
+
 const CHANNEL: &str = "agent-direct-mouse";
 const PRODUCT_ID: u16 = 0xb35b;
 

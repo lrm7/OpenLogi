@@ -1700,6 +1700,9 @@ async fn reapply_native_wheel(
         .unwrap_or(Err(WriteError::RequestTimedOut {
             operation: HidppOperation::WriteWheelMode,
         }));
+    // A transport failure such as `BrokenPipe` is not in this set. The
+    // receiver was already gone; writing again on the same connection just
+    // fails the same way. The next try is the device's next presence change.
     if matches!(
         result,
         Err(WriteError::RequestTimedOut { .. }

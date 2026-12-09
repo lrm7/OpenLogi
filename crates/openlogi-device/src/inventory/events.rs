@@ -100,8 +100,10 @@ pub enum HidppEventSource {
     /// sensor, or the battery.
     Backlight,
     /// A mouse's `HiResWheel` (`0x2121`) feature reported its wheel switching
-    /// between ratchet and free-spin on the device. The wheel mode a client
-    /// shows is the SmartShift one, which the client re-reads.
+    /// between ratchet and free-spin. This is not a presence change: the
+    /// arrival trigger a full reconciliation sends makes the mouse emit the
+    /// same notification again, and probing the keyboard on that loop keeps
+    /// it awake. See [`Self::reconciles_inventory`].
     HiResWheelRatchet,
 }
 
@@ -117,8 +119,37 @@ impl HidppEventSource {
                 | Self::DisableKeys
                 | Self::ExtendedReportRate
                 | Self::Backlight
-                | Self::HiResWheelRatchet
         )
+    }
+
+    /// Whether the inventory watcher should run a reconciliation for this
+    /// notification.
+    ///
+    /// A ratchet notification is recognized and then dropped. Reconciling it
+    /// calls `trigger_device_arrival`, the mouse answers with another ratchet
+    /// report, and the next pass probes every paired device — including a
+    /// keyboard whose idle timer that traffic resets.
+    #[must_use]
+    pub const fn reconciles_inventory(self) -> bool {
+        !matches!(self, Self::HiResWheelRatchet)
+    }
+
+    /// Why a reconciliation triggered by this notification is running.
+    #[must_use]
+    pub const fn reconcile_reason(self) -> &'static str {
+        match self {
+            Self::ReceiverConnection => "receiver device connected or disconnected",
+            Self::WirelessDeviceStatus => "device woke or reconnected",
+            Self::BatteryStatus | Self::UnifiedBattery | Self::BatteryVoltage => "battery report",
+            Self::AdcMeasurement => "adc measurement",
+            Self::FnInversion => "fn lock changed on the device",
+            Self::ExtendedDpi => "dpi changed on the device",
+            Self::MultiPlatform => "platform changed on the device",
+            Self::DisableKeys => "disabled keys changed on the device",
+            Self::ExtendedReportRate => "report rate changed on the device",
+            Self::Backlight => "backlight changed on the device",
+            Self::HiResWheelRatchet => "hi-res wheel ratchet is not an inventory change",
+        }
     }
 }
 
@@ -212,6 +243,16 @@ pub struct EventNotifier {
 }
 
 impl EventNotifier {
+    /// Queue `source` the way a channel listener does.
+    ///
+    /// The production listener is the only caller of [`Self::notify`]. Tests
+    /// of a watcher that does not own a HID channel use this to show that a
+    /// notification does not start a probe.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn emit_for_test(&self, source: HidppEventSource) {
+        self.notify(source);
+    }
+
     fn notify(&self, source: HidppEventSource) {
         let _ = self.sender.try_send(source);
         #[cfg(test)]
@@ -522,6 +563,19 @@ struct SubscriptionState {
 }
 
 impl SubscriptionState {
+    /// The reconciliation this report asks for, if it is a real presence or
+    /// settings change. A HiResWheel ratchet is recognized by [`Self::decode`]
+    /// and then dropped here, so a burst of them cannot enqueue a probe.
+    fn reconciliation_request(&self, raw: HidppMessage, matched: bool) -> Option<HidppEventSource> {
+        let source = self.decode(raw, matched)?;
+        if source.reconciles_inventory() {
+            Some(source)
+        } else {
+            debug!(?source, "HID++ notification is not an inventory change");
+            None
+        }
+    }
+
     fn decode(&self, raw: HidppMessage, matched: bool) -> Option<HidppEventSource> {
         if matched {
             return None;
@@ -784,7 +838,7 @@ impl ChannelEventSubscriptions {
         let listener = channel.add_msg_listener_guarded({
             let state = Arc::clone(&state);
             move |raw, matched| {
-                if let Some(source) = state.decode(raw, matched) {
+                if let Some(source) = state.reconciliation_request(raw, matched) {
                     state.notifier.notify(source);
                 }
             }
@@ -1230,11 +1284,12 @@ mod tests {
     }
 
     /// The mode-shift button switching the wheel between ratchet and
-    /// free-spin sends a `0x2121` ratchet-switch broadcast. It bumps the
-    /// revision, so a client re-reads SmartShift. A movement report on the
-    /// same index is input, not a setting.
+    /// free-spin sends a `0x2121` ratchet-switch broadcast. It is recognized
+    /// and then dropped: it is not a presence change, it does not move the
+    /// settings revision, and a burst of them does not enqueue a
+    /// reconciliation. A movement report on the same index is input.
     #[test]
-    fn a_wheel_ratchet_switch_bumps_the_revision() {
+    fn a_wheel_ratchet_switch_does_not_reconcile() {
         let mouse = EventFeatureIndices::from_feature_ids(&[0x0001, 0x0003, 0x2121]);
         assert_eq!(mouse.hires_wheel, Some(3));
         let state = state(Some(ReceiverProtocol::Bolt));
@@ -1261,7 +1316,15 @@ mod tests {
             state.decode(ratchet, false),
             Some(HidppEventSource::HiResWheelRatchet)
         );
-        assert_eq!(handle.settings_revision(1), 2);
+        assert!(!HidppEventSource::HiResWheelRatchet.reconciles_inventory());
+        // A scripted burst, the shape a mouse emits while a probe pokes it.
+        // None of them may ask for a reconciliation or look like a setting
+        // the next scan has to republish.
+        for _ in 0..6 {
+            assert_eq!(state.reconciliation_request(freespin, false), None);
+            assert_eq!(state.reconciliation_request(ratchet, false), None);
+        }
+        assert_eq!(handle.settings_revision(1), 0);
 
         // Low resolution, 1 period, deltaV = -1.
         let mut movement = [0; 16];
@@ -1276,7 +1339,9 @@ mod tests {
             state.decode(v20::Message::Long(header(1, 0xd), payload).into(), false),
             None
         );
-        assert_eq!(handle.settings_revision(1), 2);
+        assert_eq!(handle.settings_revision(1), 0);
+        // A real presence change on the same device still reconciles.
+        assert!(HidppEventSource::ReceiverConnection.reconciles_inventory());
     }
 
     #[test]

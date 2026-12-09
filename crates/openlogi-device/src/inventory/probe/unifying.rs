@@ -210,6 +210,9 @@ async fn drain_device_arrival(
     idle_timeout: Duration,
 ) -> Option<Vec<UnifyingDeviceConnection>> {
     let rx = unifying.listen();
+    // Held across both triggers and both drains. Connection reports this
+    // trigger fabricates must not enqueue another reconciliation, or the
+    // next pass triggers arrival again.
     let _receiver_snapshot = subscriptions.map(EventSubscriptionHandle::begin_receiver_snapshot);
     // Newer Lightspeed receivers can already have notifications enabled (or
     // emit the requested arrival event without changing the legacy Unifying
