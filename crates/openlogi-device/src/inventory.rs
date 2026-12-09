@@ -9,7 +9,7 @@ use std::{
 
 use futures_concurrency::future::Join as _;
 use hidpp::channel::HidppChannel;
-use openlogi_core::device::DeviceInventory;
+use openlogi_core::device::{DeviceInventory, PairedDevice};
 use thiserror::Error;
 use tracing::{debug, warn};
 
@@ -35,7 +35,9 @@ use cache::{CACHE_MISS_GRACE, CacheKey, CacheOutcome, Cached};
 use channel_cache::ChannelCache;
 use events::{ChannelEventSubscriptions, EventNotifier, EventSubscriptionHandle};
 use persist::{ProbeCacheSnapshot, ProbeCacheStore};
-use probe::{NodeProbe, PassContext, ProbeTimeouts, ProbeVerdict, probe_one};
+use probe::{
+    NodeProbe, OnlineContact, PassContext, ProbeTimeouts, ProbeVerdict, no_spared, probe_one,
+};
 #[cfg(test)]
 use probe::{UNIFYING_CACHED_SLOT_PROBE_TIMEOUT, UNIFYING_SLOT_PROBE_TIMEOUT};
 
@@ -110,6 +112,12 @@ pub struct Enumerator {
     event_notifier: Option<EventNotifier>,
     /// The timeouts every pass's probes run under.
     timeouts: ProbeTimeouts,
+    /// [`OnlineContact::Spare`] only while [`Self::enumerate_recovery`] is
+    /// probing a slot that is offline or a node whose last check failed.
+    contact: OnlineContact,
+    /// The inventories the last pass published, in that pass's order.
+    /// A quiet recovery returns this instead of opening HID++.
+    last_inventories: Vec<DeviceInventory>,
 }
 
 /// An open channel to a receiver / direct-device HID node, held across
@@ -128,6 +136,39 @@ struct PreparedNodes {
     active: Vec<ActiveNode>,
     open_failures: Vec<NodeId>,
     retiring: Vec<NodeId>,
+}
+
+/// Probe every open node of one pass. `spared_by_node` is empty unless this
+/// is a recovery pass that must not address devices it already knows are online.
+async fn probe_active(
+    contact: OnlineContact,
+    spared_by_node: &HashMap<NodeId, HashMap<u8, PairedDevice>>,
+    cache: &HashMap<CacheKey, Cached>,
+    now: Instant,
+    timeouts: &ProbeTimeouts,
+    active: Vec<ActiveNode>,
+) -> Vec<(NodeId, Arc<HidppChannel>, NodeProbe)> {
+    active
+        .into_iter()
+        .map(|(info, channel, events)| {
+            let spared = spared_by_node.get(&info.id).unwrap_or_else(|| no_spared());
+            async move {
+                let node = info.id.clone();
+                let pass = PassContext {
+                    cache,
+                    now,
+                    subscriptions: events.as_ref(),
+                    timeouts,
+                    contact,
+                    spared,
+                };
+                let probe = probe_one(info, Arc::clone(&channel), pass).await;
+                (node, channel, probe)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join()
+        .await
 }
 
 fn routes_for_inventories(inventories: &[DeviceInventory]) -> Vec<DeviceRoute> {
@@ -388,6 +429,8 @@ impl Enumerator {
             retry_needed_last_tick: false,
             event_notifier: None,
             timeouts: ProbeTimeouts::DEFAULT,
+            contact: OnlineContact::Probe,
+            last_inventories: Vec::new(),
         }
     }
 
@@ -622,6 +665,36 @@ impl Enumerator {
             .map(|(inv, _, _)| inv)
     }
 
+    /// Recovery pass. When every known device is online and the last probe
+    /// was healthy, republish that snapshot and send no HID++: no ping, no
+    /// feature list, no battery read, no `trigger_device_arrival`. Those
+    /// reset the firmware idle timer on an RGB keyboard.
+    ///
+    /// A slot that is offline, or a node whose last check failed or whose
+    /// channel was replaced, is probed. Devices that were already online are
+    /// not addressed. On Bolt the arrival trigger is skipped too — it wakes
+    /// every paired device — and the pairing registers say who came back.
+    pub async fn enumerate_recovery(&mut self) -> Result<Vec<DeviceInventory>, InventoryError> {
+        if self.recovery_is_quiet() {
+            debug!("recovery scan left known-online devices untouched");
+            return Ok(self.last_inventories.clone());
+        }
+        self.contact = OnlineContact::Spare;
+        let result = self.enumerate().await;
+        self.contact = OnlineContact::Probe;
+        result
+    }
+
+    /// The last snapshot can stand in for a probe: nothing is offline, no
+    /// node is mid-failure, and no channel is waiting to be replaced.
+    fn recovery_is_quiet(&self) -> bool {
+        !self.last_inventories.is_empty()
+            && !self.retry_needed_last_tick
+            && !self.open_failures_last_tick
+            && !self.channels.has_retiring()
+            && self.ledger.all_settled_online()
+    }
+
     /// [`Self::enumerate`] plus whether every probed node produced a complete
     /// enough snapshot for the one-shot caller to stop early, and whether every
     /// probed node answered this cycle. Completeness is separate from per-node
@@ -650,26 +723,21 @@ impl Enumerator {
         // Probe each open channel concurrently, sharing `&cache` read-only;
         // updates are collected and applied afterwards (no `RefCell`). Each
         // probe bounds its own I/O by the pass's timeouts (`probe_one`).
-        let results = {
-            let cache = &self.cache;
-            let timeouts = &self.timeouts;
-            active
-                .into_iter()
-                .map(|(info, channel, events)| async move {
-                    let node = info.id.clone();
-                    let pass = PassContext {
-                        cache,
-                        now,
-                        subscriptions: events.as_ref(),
-                        timeouts,
-                    };
-                    let probe = probe_one(info, Arc::clone(&channel), pass).await;
-                    (node, channel, probe)
-                })
-                .collect::<Vec<_>>()
-                .join()
-                .await
+        let contact = self.contact;
+        let spared_by_node = if contact == OnlineContact::Spare {
+            self.ledger.online_devices()
+        } else {
+            HashMap::new()
         };
+        let results = probe_active(
+            contact,
+            &spared_by_node,
+            &self.cache,
+            now,
+            &self.timeouts,
+            active,
+        )
+        .await;
 
         let (mut inventories, mut outcomes) = (Vec::new(), Vec::new());
         // Aggregates for the one-shot retry. `all_complete` can stop
@@ -769,6 +837,7 @@ impl Enumerator {
         });
         self.retry_needed_last_tick =
             !all_healthy || !self.misses.is_empty() || missing_receiver_identity;
+        self.last_inventories.clone_from(&inventories);
         self.flush_cache();
         Ok((inventories, all_complete, all_healthy))
     }

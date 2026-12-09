@@ -530,6 +530,39 @@ impl<K: Eq + Hash + Clone> NodeLedger<K> {
     pub(super) fn contains_last_good(&self, node: &K) -> bool {
         self.last_good.contains_key(node)
     }
+
+    /// Every settled node answered and every paired device is online.
+    /// Recovery republishes that snapshot without HID++.
+    pub(super) fn all_settled_online(&self) -> bool {
+        !self.last_good.is_empty()
+            && self.failures.is_empty()
+            && self
+                .last_good
+                .values()
+                .all(|inventory| inventory.paired.iter().all(|device| device.online))
+    }
+
+    /// The online devices of each settled node, so a recovery pass can
+    /// republish them without addressing them.
+    pub(super) fn online_devices(
+        &self,
+    ) -> HashMap<K, HashMap<u8, openlogi_core::device::PairedDevice>>
+    where
+        K: Clone,
+    {
+        self.last_good
+            .iter()
+            .map(|(node, inventory)| {
+                let online = inventory
+                    .paired
+                    .iter()
+                    .filter(|device| device.online)
+                    .map(|device| (device.slot, device.clone()))
+                    .collect();
+                (node.clone(), online)
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

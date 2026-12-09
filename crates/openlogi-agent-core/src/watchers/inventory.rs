@@ -554,7 +554,14 @@ impl InventoryWorker {
         // Repair retries use completion, or a pass longer than
         // `FAST_RETRY_DELAY` would already be due when it returns (#1774).
         let started = Instant::now();
-        let result = self.enumerator.enumerate().await;
+        // A recovery scan must not address a device that is already online.
+        // A ping, a feature walk, a battery read, or an arrival trigger resets
+        // the firmware idle timer, so an RGB keyboard never dims.
+        let result = if trigger == ReconcileTrigger::RecoveryScan {
+            self.enumerator.enumerate_recovery().await
+        } else {
+            self.enumerator.enumerate().await
+        };
         self.complete_enumeration(trigger, result, started).await
     }
 

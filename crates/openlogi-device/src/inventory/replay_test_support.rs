@@ -298,13 +298,22 @@ pub(super) struct BoltFixture {
 }
 
 pub(super) fn bolt_fixture(tag: &str, slots: &[BoltSlot], pass_count: usize) -> BoltFixture {
+    let passes = vec![slots.to_vec(); pass_count];
+    bolt_fixture_passes(tag, &passes)
+}
+
+/// Like [`bolt_fixture`], with a different slot picture on each pass.
+/// The node's declared slots follow the first pass; later passes must agree
+/// with [`crate::replay::ReplayBackend::set_receiver_slot_state`].
+pub(super) fn bolt_fixture_passes(tag: &str, passes: &[Vec<BoltSlot>]) -> BoltFixture {
     // Register locks are host-wide. Independent replay scenarios must not
     // contend for the same synthetic receiver, including across test processes.
+    let slots = passes.first().map_or(&[][..], Vec::as_slice);
     let node_id = NodeId::from(format!("scenario-bolt-node-{}-{tag}", std::process::id()));
     let product_id = 0xc548;
     let mut exchanges = Vec::new();
-    for _ in 0..pass_count {
-        exchanges.extend(bolt_pass_exchanges(slots));
+    for pass in passes {
+        exchanges.extend(bolt_pass_exchanges(pass));
     }
     BoltFixture {
         node_id: node_id.clone(),

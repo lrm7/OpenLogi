@@ -29,7 +29,7 @@ use super::{
 use crate::backend::NodeInfo;
 use crate::host_lock::ReceiverRegisterPhase;
 use crate::inventory::cache::{
-    CacheKey, CacheOutcome, Cached, ProbeTarget, is_stale, probe_or_reuse,
+    CacheKey, CacheOutcome, Cached, ProbeTarget, is_stale, probe_or_reuse, seen,
 };
 use crate::inventory::events::EventSubscriptionHandle;
 use crate::inventory::features::ProbedFeatures;
@@ -339,6 +339,20 @@ pub(in crate::inventory) async fn probe_unifying_slot(
     pass: PassContext<'_>,
 ) -> Option<(PairedDevice, CacheOutcome)> {
     let slot = event.index;
+    if event.online
+        && let Some(prior) = pass.spared.get(&slot)
+    {
+        let mut device = prior.clone();
+        device.online = true;
+        device.settings_revision = pass.settings_revision(slot);
+        return Some((
+            device,
+            seen(Some(CacheKey::UnifyingSlot {
+                receiver_uid: receiver_uid.to_string(),
+                slot,
+            })),
+        ));
+    }
     // Cache key: full receiver serial + slot so two Unifying receivers with
     // a device on the same slot number never share a cache entry.
     let id = CacheKey::UnifyingSlot {
