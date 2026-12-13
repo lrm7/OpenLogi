@@ -246,6 +246,12 @@ pub struct RgbLinkNotice {
     pub slot: u8,
     /// Wireless product id reported with the connection.
     pub wpid: u16,
+    /// The probe's own arrival trigger produced this notice.
+    ///
+    /// That rebroadcast is not a new reconciliation. It is still the first
+    /// online report after the receiver itself was replugged, which is when
+    /// a resume has to paint.
+    pub rebroadcast: bool,
 }
 
 /// The sending half of the HID++ notification channels.
@@ -658,20 +664,27 @@ impl SubscriptionState {
         }
 
         if let Some(link) = slot_link(self.protocol, raw) {
-            if self.receiver_snapshot_depth.load(Ordering::Acquire) != 0 {
+            // The probe holds the snapshot while it asks the receiver to
+            // rebroadcast every slot. Those reports must not start another
+            // reconciliation. An online one is still queued: after a receiver
+            // replug it is the first time the keyboard is seen up, and the
+            // resume decides whether this channel is a new one.
+            let rebroadcast = self.receiver_snapshot_depth.load(Ordering::Acquire) != 0;
+            if link.online {
+                self.notifier.notify_rgb_link(RgbLinkNotice {
+                    channel: self.channel.clone(),
+                    slot: link.index,
+                    wpid: link.wpid,
+                    rebroadcast,
+                });
+            }
+            if rebroadcast {
                 return None;
             }
             // The slot connected or dropped between scans, which may never
             // see it offline. Only a live link is worth a paint ahead of the
             // probe: an offline slot stays dark until a key brings it up.
             self.update_lock_keys(link.index, LockKeyState::forget);
-            if link.online {
-                self.notifier.notify_rgb_link(RgbLinkNotice {
-                    channel: self.channel.clone(),
-                    slot: link.index,
-                    wpid: link.wpid,
-                });
-            }
             return Some(HidppEventSource::ReceiverConnection);
         }
 
@@ -1028,6 +1041,7 @@ mod tests {
         let notice = links.try_recv().expect("online slot");
         assert_eq!(notice.slot, 2);
         assert_eq!(notice.wpid, 0x1234);
+        assert!(!notice.rebroadcast);
     }
 
     #[test]
@@ -1050,7 +1064,7 @@ mod tests {
     }
 
     #[test]
-    fn a_receiver_snapshot_does_not_queue_an_immediate_repaint() {
+    fn a_receiver_snapshot_queues_the_rebroadcast_without_another_reconciliation() {
         let (notifier, mut receiver) = event_channel();
         let state = Arc::new(SubscriptionState {
             protocol: Some(ReceiverProtocol::Unifying),
@@ -1061,9 +1075,9 @@ mod tests {
         });
         assert_eq!(state.decode(connection(2, 0x02), false), None);
         let mut links = receiver.take_rgb_links();
-        links
-            .try_recv()
-            .expect_err("a snapshot rebroadcast is not a resume");
+        let notice = links.try_recv().expect("the rebroadcast is still a notice");
+        assert!(notice.rebroadcast);
+        assert_eq!(notice.slot, 2);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
+use openlogi_hid::inventory::events::RgbLinkNotice;
 use openlogi_hid::write::RgbControlLease;
 use openlogi_hid::{DeviceRoute, WeakSharedChannel};
 use tokio::sync::watch;
@@ -30,6 +31,19 @@ pub(crate) enum CachedUnit {
     Missing,
     /// The lease names this unit. `None` is a device that reported no `0x0003`.
     Held(Option<[u8; 4]>),
+}
+
+/// Whether the lease on `route` was taken through `notice`'s connection.
+pub(crate) fn lease_matches_channel(route: &DeviceRoute, notice: &RgbLinkNotice) -> bool {
+    SESSION
+        .lock()
+        .held
+        .get(&route.to_string())
+        .is_some_and(|held| {
+            held.binding
+                .upgrade()
+                .is_some_and(|live| live.same_connection(&notice.channel))
+        })
 }
 
 /// The unit ID on the lease this session holds for `route`.

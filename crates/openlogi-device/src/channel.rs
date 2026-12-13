@@ -60,6 +60,27 @@ impl SharedChannel {
             .is_some_and(|live| Arc::ptr_eq(&self.channel, &live))
     }
 
+    /// Whether `other` is this same allocation.
+    #[must_use]
+    pub fn same_allocation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.channel, &other.channel)
+    }
+
+    /// Whether the transport still has the device.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        self.channel.is_connected()
+    }
+
+    /// Address `channel` as `route`.
+    ///
+    /// The connection a notice just arrived on, named as the route this
+    /// session already drives. The registry may not have published it yet.
+    #[must_use]
+    pub fn addressing(channel: Arc<HidppChannel>, route: DeviceRoute) -> Self {
+        Self::new(channel, route)
+    }
+
     pub(crate) fn channel(&self) -> &Arc<HidppChannel> {
         &self.channel
     }

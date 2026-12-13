@@ -58,8 +58,7 @@ async fn failed_confirmation_and_repairs_keep_delayed_work_until_recovery() {
     let (events, mut published) = tokio::sync::mpsc::unbounded_channel();
     let (_refresh, refresh_requests) = tokio::sync::mpsc::channel(1);
     let (_rescan, rescans) = tokio::sync::mpsc::channel(1);
-    let (_notifier, mut hid_events) = openlogi_hid::inventory::events::event_channel();
-    let rgb_links = hid_events.take_rgb_links();
+    let (_notifier, hid_events) = openlogi_hid::inventory::events::event_channel();
     let start = Instant::now();
     let mut worker = super::InventoryWorker {
         events,
@@ -70,7 +69,6 @@ async fn failed_confirmation_and_repairs_keep_delayed_work_until_recovery() {
         state: super::WatchState::default(),
         hotplug: None,
         hid_events,
-        rgb_links,
         schedule: Schedule::new(start),
         wake_detector: WakeDetector::new(SystemTime::now(), start),
         device_io,
@@ -153,8 +151,7 @@ async fn hires_wheel_ratchet_notifications_do_not_reconcile() {
     let (events, _published) = tokio::sync::mpsc::unbounded_channel();
     let (_refresh, refresh_requests) = tokio::sync::mpsc::channel(1);
     let (_rescan, rescans) = tokio::sync::mpsc::channel(1);
-    let (notifier, mut hid_events) = openlogi_hid::inventory::events::event_channel();
-    let rgb_links = hid_events.take_rgb_links();
+    let (notifier, hid_events) = openlogi_hid::inventory::events::event_channel();
     let start = Instant::now();
     let mut worker = super::InventoryWorker {
         events,
@@ -165,7 +162,6 @@ async fn hires_wheel_ratchet_notifications_do_not_reconcile() {
         state: super::WatchState::default(),
         hotplug: None,
         hid_events,
-        rgb_links,
         schedule: Schedule::new(start),
         wake_detector: WakeDetector::new(SystemTime::now(), start),
         device_io,
@@ -607,8 +603,7 @@ async fn reopening_a_retired_channel_requests_device_wake_before_its_snapshot() 
     let (events, mut published) = tokio::sync::mpsc::unbounded_channel();
     let (_refresh, refresh_requests) = tokio::sync::mpsc::channel(1);
     let (_rescan, rescans) = tokio::sync::mpsc::channel(1);
-    let (_notifier, mut hid_events) = openlogi_hid::inventory::events::event_channel();
-    let rgb_links = hid_events.take_rgb_links();
+    let (_notifier, hid_events) = openlogi_hid::inventory::events::event_channel();
     let start = Instant::now();
     let mut worker = super::InventoryWorker {
         events,
@@ -619,7 +614,6 @@ async fn reopening_a_retired_channel_requests_device_wake_before_its_snapshot() 
         state: super::WatchState::default(),
         hotplug: None,
         hid_events,
-        rgb_links,
         schedule: Schedule::new(start),
         wake_detector: WakeDetector::new(SystemTime::now(), start),
         device_io,
@@ -718,8 +712,7 @@ async fn a_capture_dead_channel_report_wakes_the_worker_and_replaces_the_channel
     let (events, mut published) = tokio::sync::mpsc::unbounded_channel();
     let (_refresh, refresh_requests) = tokio::sync::mpsc::channel(1);
     let (_rescan, rescans) = tokio::sync::mpsc::channel(1);
-    let (_notifier, mut hid_events) = openlogi_hid::inventory::events::event_channel();
-    let rgb_links = hid_events.take_rgb_links();
+    let (_notifier, hid_events) = openlogi_hid::inventory::events::event_channel();
     let start = Instant::now();
     let mut worker = super::InventoryWorker {
         events,
@@ -730,7 +723,6 @@ async fn a_capture_dead_channel_report_wakes_the_worker_and_replaces_the_channel
         state: super::WatchState::default(),
         hotplug: None,
         hid_events,
-        rgb_links,
         schedule: Schedule::new(start),
         wake_detector: WakeDetector::new(SystemTime::now(), start),
         device_io,

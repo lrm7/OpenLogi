@@ -379,7 +379,6 @@ async fn run_watcher(
         state: WatchState::default(),
         hotplug,
         hid_events,
-        rgb_links,
         schedule: Schedule::new(now),
         wake_detector: WakeDetector::new(SystemTime::now(), now),
         device_io,
@@ -391,6 +390,20 @@ async fn run_watcher(
         () = worker.run() => {}
         () = forward_backlights(backlight_events, backlight_tx, backlight_io) => {}
         () = forward_lock_keys(lock_key_events, lock_key_tx, lock_key_io) => {}
+        () = forward_rgb_links(rgb_links) => {}
+    }
+}
+
+/// Paint a keyboard the session already drives as soon as its link is up.
+///
+/// Runs beside the probe, so a notice that arrives while `trigger_device_arrival`
+/// is still retrying is claimed before that probe walks features. The idle and
+/// sleep timeouts stay on the reconciliation that follows.
+async fn forward_rgb_links(
+    mut links: mpsc::Receiver<openlogi_hid::inventory::events::RgbLinkNotice>,
+) {
+    while let Some(link) = links.recv().await {
+        crate::hardware::rgb_resume::on_link(&link);
     }
 }
 
@@ -466,7 +479,6 @@ struct InventoryWorker {
     state: WatchState,
     hotplug: Option<openlogi_hid::backend::HotplugStream>,
     hid_events: openlogi_hid::inventory::events::EventReceiver,
-    rgb_links: tokio::sync::mpsc::Receiver<openlogi_hid::inventory::events::RgbLinkNotice>,
     schedule: Schedule,
     wake_detector: WakeDetector,
     device_io: DeviceIoGate,
@@ -509,10 +521,8 @@ impl InventoryWorker {
                 }
             }
             ReconcileTrigger::HidEvent(source) => {
-                // Ahead of the settle and the arrival trigger, so a keyboard
-                // this session already drives is repainted while the probe
-                // is still failing its first trigger.
-                self.resume_rgb_links();
+                // `forward_rgb_links` is already reading the queue, including
+                // through the settle and the arrival trigger.
                 info!(
                     reason = source.reconcile_reason(),
                     ?source,
@@ -527,7 +537,6 @@ impl InventoryWorker {
                 while let Ok(drained) = self.hid_events.try_recv() {
                     device_wake |= drained == HidppEventSource::WirelessDeviceStatus;
                 }
-                self.resume_rgb_links();
                 if device_wake && self.events.send(InventoryEvent::DeviceWake).is_err() {
                     return false;
                 }
@@ -548,12 +557,6 @@ impl InventoryWorker {
             | ReconcileTrigger::RecoveryScan => {}
         }
         true
-    }
-
-    fn resume_rgb_links(&mut self) {
-        while let Ok(link) = self.rgb_links.try_recv() {
-            crate::hardware::rgb_resume::on_link(&link);
-        }
     }
 
     async fn reconcile(&mut self, trigger: ReconcileTrigger) -> bool {

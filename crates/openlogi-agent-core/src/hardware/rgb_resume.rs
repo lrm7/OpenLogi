@@ -9,6 +9,12 @@
 //! could not be restored is recorded anyway, so leaving still puts the
 //! previous flags back and the reconciliation still paints.
 //!
+//! Unplugging the receiver drops the channel the lease was taken on. The
+//! keyboard's next online report is the new channel, often the probe's own
+//! rebroadcast, before the registry publishes that channel. The resume writes
+//! there after reading the unit id again. A rebroadcast on the channel the
+//! lease already holds is not a resume: the probe asks for it on every pass.
+//!
 //! Left as they are:
 //!
 //! - A reconciliation that is already inside its probe can claim once more
@@ -176,12 +182,7 @@ fn choose(link: &RgbLinkNotice, installed: &DeviceAccess) -> Option<Choice> {
         link.wpid,
         &known,
         rgb_control::cached_feature_index,
-        |route| {
-            installed
-                .registry
-                .lookup(route)
-                .is_some_and(|channel| channel.same_connection(&link.channel))
-        },
+        |route| connection_for(link, route, installed).is_some(),
         rgb_wake::latest,
     )?;
     // No lease means there is no unit to compare, so the fast path does not
@@ -195,6 +196,78 @@ fn choose(link: &RgbLinkNotice, installed: &DeviceAccess) -> Option<Choice> {
         lighting,
         unit,
     })
+}
+
+/// What the registry currently publishes for the route.
+#[derive(Clone, Copy)]
+enum Published {
+    /// The notice arrived on this connection.
+    This,
+    /// A different connection is up.
+    OtherLive,
+    /// Nothing is published, or the published connection has gone.
+    Gone,
+}
+
+/// Whether a resume may write for this notice.
+fn notice_writable(
+    rebroadcast: bool,
+    same_lease: bool,
+    published: Published,
+    notice_open: bool,
+) -> bool {
+    // The probe rebroadcasts every online slot. On the channel we already
+    // hold, that is not a replug and must not claim again.
+    if rebroadcast && same_lease {
+        return false;
+    }
+    match published {
+        Published::This => true,
+        Published::OtherLive => false,
+        Published::Gone => notice_open,
+    }
+}
+
+/// The connection a resume may write, when `link` names a keyboard this
+/// session already drives at `route`.
+fn connection_for(
+    link: &RgbLinkNotice,
+    route: &DeviceRoute,
+    installed: &DeviceAccess,
+) -> Option<SharedChannel> {
+    let (published, current) = match installed.registry.lookup(route) {
+        Some(current) if current.same_connection(&link.channel) => (Published::This, Some(current)),
+        Some(current) if current.is_connected() => (Published::OtherLive, None),
+        Some(_) | None => (Published::Gone, None),
+    };
+    let open = link.channel.strong_count() > 0;
+    if !notice_writable(
+        link.rebroadcast,
+        rgb_control::lease_matches_channel(route, link),
+        published,
+        open,
+    ) {
+        return None;
+    }
+    if let Some(current) = current {
+        return Some(current);
+    }
+    let channel = link.channel.upgrade()?;
+    Some(SharedChannel::addressing(channel, route.clone()))
+}
+
+/// Whether `channel` is still the one to write. A replug's channel is not in
+/// the registry until the probe publishes it; a later live publication of a
+/// different connection means this resume lost.
+fn channel_is_current(registry: &openlogi_hid::ChannelRegistry, channel: &SharedChannel) -> bool {
+    if registry.is_current(channel) {
+        return true;
+    }
+    match registry.lookup(channel.route()) {
+        Some(published) if published.same_allocation(channel) => true,
+        Some(published) if published.is_connected() => false,
+        Some(_) | None => channel.is_connected(),
+    }
 }
 
 fn begin_stamp(route: &DeviceRoute, lighting: Lighting) -> u64 {
@@ -286,7 +359,7 @@ async fn drive(access: &DeviceAccess, choice: &Choice, channel: &SharedChannel) 
     let device_io = access.device_io.clone();
     let registry = access.registry.clone();
     let current = channel.clone();
-    let available = move || device_io.allows_io() && registry.is_current(&current);
+    let available = move || device_io.allows_io() && channel_is_current(&registry, &current);
     if !available() {
         return false;
     }
@@ -336,12 +409,9 @@ pub(crate) fn on_link(link: &RgbLinkNotice) {
     let Some(choice) = choose(link, &installed) else {
         return;
     };
-    let Some(channel) = installed.registry.lookup(&choice.route) else {
+    let Some(channel) = connection_for(link, &choice.route, &installed) else {
         return;
     };
-    if !channel.same_connection(&link.channel) {
-        return;
-    }
     let generation = begin_stamp(&choice.route, choice.lighting.clone());
     debug!(
         slot = link.slot,
@@ -438,6 +508,26 @@ mod tests {
         let generation = begin_stamp(&route, lighting.clone());
         assert!(covers(&route, &lighting));
         assert!(finish_stamp(&route, generation, false));
+    }
+
+    #[test]
+    fn a_probe_rebroadcast_on_the_same_lease_is_not_resumed() {
+        assert!(!notice_writable(true, true, Published::This, true));
+    }
+
+    #[test]
+    fn a_probe_rebroadcast_on_a_new_receiver_is_resumed() {
+        assert!(notice_writable(true, false, Published::Gone, true));
+        assert!(
+            !notice_writable(true, false, Published::OtherLive, true),
+            "a live channel that is not this notice owns the route"
+        );
+        assert!(!notice_writable(true, false, Published::Gone, false));
+    }
+
+    #[test]
+    fn an_unsolicited_notice_on_the_open_channel_is_resumed() {
+        assert!(notice_writable(false, true, Published::This, true));
     }
 
     #[test]

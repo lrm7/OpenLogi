@@ -552,6 +552,41 @@ impl HidppChannel {
         timeout: Duration,
         abandoned: AbandonedReply,
     ) -> Result<HidppMessage, ChannelError> {
+        self.dispatch(msg, response_predicate, timeout, abandoned, false)
+            .await
+    }
+
+    /// [`Self::send_with_timeout`], but a transport error frees the header.
+    ///
+    /// [`RawHidChannel::write_report`] returning an error means the kernel
+    /// rejected the report. Holding the header for [`STALE_REPLY_GRACE`] would
+    /// make an identical retry sit out that second. The arrival trigger uses
+    /// this: the receiver stalls the first enumeration write with `EPIPE`, and
+    /// the retry is the same register write.
+    pub(crate) async fn send_releasing_rejected_write(
+        &self,
+        msg: HidppMessage,
+        response_predicate: impl Fn(&HidppMessage) -> bool + Send + 'static,
+        timeout: Duration,
+    ) -> Result<HidppMessage, ChannelError> {
+        self.dispatch(
+            msg,
+            response_predicate,
+            timeout,
+            AbandonedReply::Quarantine,
+            true,
+        )
+        .await
+    }
+
+    async fn dispatch(
+        &self,
+        msg: HidppMessage,
+        response_predicate: impl Fn(&HidppMessage) -> bool + Send + 'static,
+        timeout: Duration,
+        abandoned: AbandonedReply,
+        release_rejected: bool,
+    ) -> Result<HidppMessage, ChannelError> {
         let msg = self.normalize_outgoing(msg);
         if !self.supports_msg(&msg) {
             return Err(ChannelError::MessageTypeNotSupported);
@@ -574,7 +609,7 @@ impl HidppChannel {
         let completion = {
             let mut request = std::pin::pin!(
                 async move {
-                    let pending_request = PendingRequest::register_when_key_free(
+                    let mut pending_request = PendingRequest::register_when_key_free(
                         pending_id,
                         Arc::clone(&self.pending_messages),
                         msg,
@@ -583,9 +618,12 @@ impl HidppChannel {
                     )
                     .await;
                     if let Err(error) = self.write_hidpp_report(msg, Some(pending_id)).await {
-                        // Dropping the request abandons it as a timeout would;
-                        // `PendingQueue::abandon` says why a failed write still
-                        // leaves its header reserved.
+                        // A rejected write did not reach the device, so the
+                        // header is free for the retry. Every other failure
+                        // still reserves it: the report may have left.
+                        if release_rejected {
+                            pending_request.release_rejected_write();
+                        }
                         return PendingRequestCompletion::WriteFailed(error);
                     }
                     pending_request.receive().await.map_or(

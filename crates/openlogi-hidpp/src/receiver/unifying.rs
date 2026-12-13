@@ -164,8 +164,11 @@ impl Receiver {
     /// same trigger as its "scan all devices" pass). Used to enumerate paired
     /// devices at startup.
     pub async fn trigger_device_arrival(&self) -> Result<(), ReceiverError> {
+        // The first enumeration write on a Unifying receiver comes back
+        // `EPIPE`. The kernel rejected it, so the header must not sit in the
+        // reply grace or the retry waits that second before it can send.
         self.chan
-            .write_register(
+            .write_register_releasing_rejected_write(
                 RECEIVER_DEVICE_INDEX,
                 Register::Connections.into(),
                 [0x02, 0x00, 0x00],

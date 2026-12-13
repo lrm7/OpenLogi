@@ -201,6 +201,20 @@ impl PendingQueue {
         Ok(())
     }
 
+    /// Drops the in-flight request `id` without reserving its header.
+    ///
+    /// For a write the kernel rejected: nothing was submitted, so no reply is
+    /// coming, and the next request with that header can go out at once.
+    fn release(&mut self, id: u64) {
+        let Some(pos) = self.keys.iter().position(
+            |held| matches!(&held.state, KeyState::InFlight(in_flight) if in_flight.id == id),
+        ) else {
+            return;
+        };
+        self.keys.remove(pos);
+        self.wake_key_waiters();
+    }
+
     /// Gives up on the request with `id`, if it is still awaiting its reply:
     /// it leaves the queue but its key stays stale for [`STALE_REPLY_GRACE`],
     /// so the reply — should it still come — is discarded rather than handed
@@ -409,6 +423,9 @@ pub(super) struct PendingRequest {
     id: u64,
     pending_messages: Arc<Mutex<PendingQueue>>,
     receiver: oneshot::Receiver<HidppMessage>,
+    /// Set when the transport rejected the write, so [`Drop`] frees the header
+    /// instead of reserving it.
+    release_header: bool,
 }
 
 impl PendingRequest {
@@ -489,7 +506,13 @@ impl PendingRequest {
             id,
             pending_messages,
             receiver,
+            release_header: false,
         }
+    }
+
+    /// The kernel rejected this write. Dropping the request frees its header.
+    pub(super) fn release_rejected_write(&mut self) {
+        self.release_header = true;
     }
 
     pub(super) async fn receive(mut self) -> Option<HidppMessage> {
@@ -499,7 +522,11 @@ impl PendingRequest {
 
 impl Drop for PendingRequest {
     fn drop(&mut self) {
-        lock(&self.pending_messages).abandon(self.id, Instant::now());
+        if self.release_header {
+            lock(&self.pending_messages).release(self.id);
+        } else {
+            lock(&self.pending_messages).abandon(self.id, Instant::now());
+        }
     }
 }
 

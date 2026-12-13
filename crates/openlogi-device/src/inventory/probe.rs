@@ -43,9 +43,9 @@ pub(super) use unifying::{
 /// ping; we err on the side of waiting.
 const ARRIVAL_DRAIN_TIMEOUT: Duration = Duration::from_millis(1500);
 
-/// A Unifying receiver can transiently stall the first arrival-trigger write
-/// while its previous scan settles. Retry once inside the same probe instead
-/// of making the inventory ledger treat that single write as a dead channel.
+/// Pause before the one retry of an arrival trigger the kernel rejected.
+/// The rejection itself frees the header; this is only the gap before the
+/// same write is sent again, not the reply-grace window.
 const UNIFYING_TRIGGER_RETRY_DELAY: Duration = Duration::from_millis(300);
 
 /// One device-arrival trigger addresses the receiver itself and should ACK
