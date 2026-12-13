@@ -1341,21 +1341,22 @@ fn what_happens(
 ) -> impl IntoElement {
     let idle_s = idle.unwrap_or_else(|| resolved_timeouts(cx).0);
     let sleep_s = sleep.unwrap_or_else(|| resolved_timeouts(cx).1);
+    let lighting = AppState::try_read(cx).map_or_else(Lighting::default, AppState::lighting);
     PanelCard::new(
         tr!("lighting.power_what"),
         Icon::new(IconName::Info),
         v_flex().gap_2()
-            .child(h_flex().gap_2().items_center().child(mini_board(kind, pal, 1.)).child(
+            .child(h_flex().gap_2().items_center().child(mini_board(kind, &lighting, pal, 100)).child(
                 v_flex()
                     .child(div().text_body().child(tr!("lighting.power_typing")))
                     .child(div().text_caption().text_color(pal.text_muted).child(tr!("lighting.power_typing_hint"))),
             ))
-            .child(h_flex().gap_2().items_center().child(mini_board(kind, pal, 0.5)).child(
+            .child(h_flex().gap_2().items_center().child(mini_board(kind, &lighting, pal, 50)).child(
                 v_flex()
                     .child(div().text_body().child(tr!("lighting.power_after_dim", time => time_label(idle_s).to_string())))
                     .child(div().text_caption().text_color(pal.text_muted).child(tr!("lighting.power_dim_hint"))),
             ))
-            .child(h_flex().gap_2().items_center().child(mini_board(kind, pal, 0.)).child(
+            .child(h_flex().gap_2().items_center().child(mini_board(kind, &lighting, pal, 0)).child(
                 v_flex()
                     .child(div().text_body().child(tr!("lighting.power_after_off", time => time_label(sleep_s).to_string())))
                     .child(div().text_caption().text_color(pal.text_muted).child(tr!("lighting.power_off_hint"))),
@@ -1364,14 +1365,30 @@ fn what_happens(
     )
 }
 
-fn mini_board(kind: BoardKind, pal: Palette, dim: f32) -> impl IntoElement {
+fn mini_board(
+    kind: BoardKind,
+    lighting: &Lighting,
+    pal: Palette,
+    dim_percent: u8,
+) -> impl IntoElement {
     let unit = board::unit_px(kind, PageScale::Power);
-    let lit = dim > 0.;
+    let preview = if dim_percent == 0 {
+        let mut off = lighting.clone();
+        off.effect = LightingEffect::Disabled;
+        off.enabled = true;
+        off
+    } else {
+        let mut lit = lighting.clone();
+        lit.brightness = u8::try_from(u16::from(lit.brightness) * u16::from(dim_percent) / 100)
+            .unwrap_or(lit.brightness);
+        lit
+    };
     div()
         .relative()
         .w(px(board::width(kind) * unit))
         .h(px(board::height() * unit))
         .children(board::shapes(kind).into_iter().map(move |shape| {
+            let color = paint_of(&shape, &preview, Zone::Keys, false);
             div()
                 .absolute()
                 .left(px(shape.x * unit))
@@ -1383,8 +1400,9 @@ fn mini_board(kind: BoardKind, pal: Palette, dim: f32) -> impl IntoElement {
                 } else {
                     px(1.)
                 })
-                .bg(if lit { theme::accent() } else { pal.border })
-                .opacity(if lit { dim } else { 1. })
+                .bg(rgb(color.packed()))
+                .border_1()
+                .border_color(pal.border)
         }))
 }
 
@@ -1504,7 +1522,11 @@ fn paint_of(shape: &Shape, lighting: &Lighting, zone: Zone, per_key: bool) -> Rg
 }
 
 fn wave_color(x: f32, saturation: u8) -> Rgb {
-    let hue = (280. - x * 10.).rem_euclid(360.);
+    // One still frame of Direction 1 across a full-size board: violet at the
+    // left, through magenta and red, orange at the right. The other way
+    // around the wheel puts a green band through the numpad.
+    let span = board::width(board::BoardKind::Full);
+    let hue = (280. + (x / span) * 110.).rem_euclid(360.);
     let chroma = f32::from(saturation) / 255.;
     let sector = hue / 60.;
     let x_part = chroma * (1. - (sector.rem_euclid(2.) - 1.).abs());
@@ -1547,4 +1569,22 @@ fn scale_brightness(color: Rgb, brightness: u8) -> Rgb {
     };
     let (r, g, b) = color.components();
     Rgb::new(scale(r), scale(g), scale(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wave_color;
+
+    #[test]
+    fn wave_runs_violet_to_orange() {
+        let (left_r, left_g, left_b) = wave_color(0., 255).components();
+        let right = board_right();
+        let (right_r, right_g, right_b) = right.components();
+        assert!(left_b > left_r && left_b > left_g);
+        assert!(right_r > right_g && right_g > right_b);
+    }
+
+    fn board_right() -> openlogi_core::color::Rgb {
+        wave_color(super::board::width(super::board::BoardKind::Full), 255)
+    }
 }
