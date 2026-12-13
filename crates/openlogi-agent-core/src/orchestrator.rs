@@ -41,6 +41,18 @@ use openlogi_ipc::{InventoryHealth, LockKeyChange, NoticeKind, SavedConfig};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+/// `0x8040` current value as a percent of the reported range.
+fn brightness_percent(reading: openlogi_hid::write::HardwareBrightness) -> u8 {
+    let span = u32::from(reading.max.saturating_sub(reading.min));
+    if span == 0 {
+        return 0;
+    }
+    let current = u32::from(reading.current.saturating_sub(reading.min));
+    u8::try_from(current.saturating_mul(100) / span)
+        .unwrap_or(100)
+        .min(100)
+}
+
 use crate::action_ring::ActionRingSessionSpec;
 use crate::capture_plan::{
     CapturePublication, PlanDevice, SharedCapturePlans, buttons_unlike_focus,
@@ -305,6 +317,46 @@ impl SharedHandles {
         self.device(route)
             .run(HidppOperation::ReadBacklight, |c| async move {
                 openlogi_hid::get_backlight_on(&c).await
+            })
+            .await
+    }
+
+    /// Read the keyboard brightness and the live power timeouts at `route`.
+    /// Brightness is read only. A failed brightness read still returns the
+    /// timeouts.
+    pub async fn read_keyboard_lighting(
+        &self,
+        route: &DeviceRoute,
+    ) -> Result<openlogi_ipc::KeyboardLightingReading, WriteError> {
+        self.device(route)
+            .run(HidppOperation::Lighting, |channel| async move {
+                let power = openlogi_hid::write::get_rgb_power_timeouts_on(&channel).await?;
+                let brightness = openlogi_hid::write::get_hardware_brightness_on(&channel)
+                    .await
+                    .ok()
+                    .map(brightness_percent);
+                Ok(openlogi_ipc::KeyboardLightingReading {
+                    brightness_percent: brightness,
+                    idle_s: power.idle_s,
+                    sleep_s: power.sleep_s,
+                })
+            })
+            .await
+    }
+
+    /// Write the live power timeouts. `None` keeps the keyboard's value.
+    /// Sleep shorter than idle is refused before the write.
+    pub async fn set_rgb_power_timeouts(
+        &self,
+        route: &DeviceRoute,
+        idle_s: Option<u16>,
+        sleep_s: Option<u16>,
+    ) -> Result<(), WriteError> {
+        self.device(route)
+            .run(HidppOperation::Lighting, move |channel| async move {
+                openlogi_hid::write::set_rgb_power_timeouts_on(&channel, idle_s, sleep_s)
+                    .await
+                    .map(|_| ())
             })
             .await
     }

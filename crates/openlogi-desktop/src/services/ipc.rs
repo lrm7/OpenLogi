@@ -73,11 +73,11 @@ pub use request::PollEventMonitor;
 pub use request::{
     CancelFlowPairing, CancelPairing, Command, ConfirmFlowPairing, LoadConfig, PairDevice,
     PairFlowPeer, ReadBacklight, ReadDisableKeys, ReadDpi, ReadEasySwitchHosts, ReadFnLock,
-    ReadForceSensing, ReadOnboard, ReadPointerSpeed, ReadReportRate, ReadSidetone, ReadSmartShift,
-    ReloadConfig, RenameEasySwitchHost, RequestAccessibilityPrompt, RetryConnection, SetBacklight,
-    SetDisableKeys, SetDpi, SetFnLock, SetForceSensing, SetLight, SetLightManualPower, SetLighting,
-    SetPointerSpeed, SetReportRate, SetSidetone, SetSmartShift, StartFlowPairing, StartPairing,
-    StopFlowPairing, UnpairDevice,
+    ReadForceSensing, ReadKeyboardLighting, ReadOnboard, ReadPointerSpeed, ReadReportRate,
+    ReadSidetone, ReadSmartShift, ReloadConfig, RenameEasySwitchHost, RequestAccessibilityPrompt,
+    RetryConnection, SetBacklight, SetDisableKeys, SetDpi, SetFnLock, SetForceSensing, SetLight,
+    SetLightManualPower, SetLighting, SetPointerSpeed, SetReportRate, SetRgbPowerTimeouts,
+    SetSidetone, SetSmartShift, StartFlowPairing, StartPairing, StopFlowPairing, UnpairDevice,
 };
 
 /// Complete identity of one Disable Keys write/reload transaction.
@@ -254,6 +254,20 @@ pub enum GuiUpdate {
         /// What the removal was for.
         intent: UnpairIntent,
         result: Result<(), UnpairFailure>,
+    },
+    /// Brightness and power timeouts read for the lighting panel.
+    KeyboardLightingRead {
+        /// Config key of the keyboard that was read.
+        key: String,
+        /// The reading, or why it failed.
+        result: Result<openlogi_ipc::KeyboardLightingReading, WriteError>,
+    },
+    /// Whether the live power timeouts were accepted.
+    RgbPowerWritten {
+        /// Config key of the keyboard that was written.
+        key: String,
+        /// Empty on success. A refusal leaves the keyboard unchanged.
+        result: Result<(), WriteError>,
     },
 }
 

@@ -160,6 +160,7 @@ fn light_the_keys(color: Rgb, cx: &mut App) {
 }
 
 pub struct LightingPanel {
+    g915: Entity<crate::features::lighting::g915::G915Panel>,
     brightness: CommitSlider<u8>,
     /// The picker behind the custom-color control.
     picker: Entity<ColorPickerState>,
@@ -174,6 +175,7 @@ impl LightingPanel {
         let initial = AppState::try_read(cx).map_or(100, |s| s.lighting().brightness);
         // The slider drives the device only on release, to avoid streaming a
         // frame burst to the keyboard for every intermediate drag value.
+        let g915 = cx.new(|cx| crate::features::lighting::g915::G915Panel::new(window, cx));
         let brightness = CommitSlider::new(
             SliderRange::new(0, 100).step(5.),
             initial,
@@ -235,6 +237,7 @@ impl LightingPanel {
             }));
         }
         Self {
+            g915,
             brightness,
             picker,
             edit: PickerEdit::Closed,
@@ -310,6 +313,18 @@ impl LightingPanel {
 
 impl Render for LightingPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let v4 = AppState::try_read(cx)
+            .and_then(AppState::current_record)
+            .is_some_and(crate::features::lighting::g915::shows_panel);
+        if v4 {
+            return self.g915.clone().into_any_element();
+        }
+        self.render_legacy(window, cx).into_any_element()
+    }
+}
+
+impl LightingPanel {
+    fn render_legacy(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = theme::palette(cx);
         let lighting = AppState::try_read(cx).map_or_else(Default::default, AppState::lighting);
 

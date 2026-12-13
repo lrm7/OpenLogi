@@ -420,6 +420,16 @@ impl Runtime {
                     AppState::apply(cx, |state| state.apply_unpaired(&route, intent, result));
                 });
             }
+            ipc::GuiUpdate::KeyboardLightingRead { key, result } => {
+                cx.update(|cx| {
+                    AppState::apply(cx, |state| state.apply_keyboard_lighting_read(&key, result));
+                });
+            }
+            ipc::GuiUpdate::RgbPowerWritten { key, result } => {
+                cx.update(|cx| {
+                    AppState::apply(cx, |state| state.apply_rgb_power_written(&key, result));
+                });
+            }
         }
     }
 

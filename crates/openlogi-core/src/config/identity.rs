@@ -354,6 +354,12 @@ pub(super) fn fold(device: &mut DeviceConfig, mut legacy: DeviceConfig, route_ke
     // folded into a canonical entry with none would drop it silently — the
     // one field here a user typed by hand, so the loss is the most visible.
     fold_option_field!(custom_name);
+    // Power timeouts and the keyboard's own brightness have no per-link slot.
+    // A route-keyed entry that was the only place the user set them must not
+    // lose them when that entry folds into the serial key.
+    fold_option_field!(hardware_brightness);
+    fold_option_field!(idle_timeout_s);
+    fold_option_field!(sleep_timeout_s);
 
     if device.identity.is_none() {
         device.identity = legacy.identity.take();
@@ -731,6 +737,31 @@ mod tests {
             Some("Desk mouse"),
             "the user's alias survives the fold"
         );
+    }
+
+    #[test]
+    fn folding_keeps_power_timeouts_and_hardware_brightness() {
+        let mut config = Config::default();
+        let legacy = DeviceConfig {
+            hardware_brightness: Some(25),
+            idle_timeout_s: Some(60),
+            sleep_timeout_s: Some(600),
+            ..DeviceConfig::default()
+        };
+        config
+            .devices
+            .insert("receiver:82839805:slot:1".to_string(), legacy);
+        config
+            .devices
+            .insert("unit:6be9d300".to_string(), DeviceConfig::default());
+
+        let canonical = PhysicalDeviceKey::parse("unit:6be9d300").expect("valid");
+        assert!(config.adopt_route(&canonical, "receiver:82839805:slot:1", None));
+
+        let folded = &config.devices["unit:6be9d300"];
+        assert_eq!(folded.hardware_brightness, Some(25));
+        assert_eq!(folded.idle_timeout_s, Some(60));
+        assert_eq!(folded.sleep_timeout_s, Some(600));
     }
 
     #[test]

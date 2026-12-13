@@ -24,7 +24,7 @@ use openlogi_core::hid::{
 };
 use openlogi_ipc::{
     AgentClient, ChosenLight, ConfigReloadError, FlowPairTarget, FlowPairingCommandError,
-    PairingCommandError, PairingFailure, SavedConfig, SavedConfigVerdict,
+    KeyboardLightingReading, PairingCommandError, PairingFailure, SavedConfig, SavedConfigVerdict,
 };
 use tarpc::client::RpcError;
 use tarpc::context;
@@ -155,6 +155,69 @@ impl Request for SetLighting {
 
     fn deliver(self, outcome: Result<Self::Answer, Unavailable>, _: &UpdateSender) {
         log_rejection("lighting", outcome);
+    }
+}
+
+/// Read the keyboard brightness and the live power timeouts.
+pub struct ReadKeyboardLighting {
+    /// Config key the answer is stored under.
+    pub key: String,
+    pub route: DeviceRoute,
+}
+
+impl Request for ReadKeyboardLighting {
+    type Answer = Result<KeyboardLightingReading, WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .read_keyboard_lighting(context::current(), self.route.clone())
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
+        let result = match outcome {
+            Ok(result) => result,
+            Err(_) => Err(WriteError::AgentUnavailable),
+        };
+        let _ = updates.send(GuiUpdate::KeyboardLightingRead {
+            key: self.key,
+            result,
+        });
+    }
+}
+
+/// Write the live idle and sleep timeouts. `None` keeps the keyboard's value.
+pub struct SetRgbPowerTimeouts {
+    /// Config key the answer is stored under.
+    pub key: String,
+    pub route: DeviceRoute,
+    pub idle_s: Option<u16>,
+    pub sleep_s: Option<u16>,
+}
+
+impl Request for SetRgbPowerTimeouts {
+    type Answer = Result<(), WriteError>;
+
+    async fn call(&self, client: &AgentClient) -> Result<Self::Answer, RpcError> {
+        client
+            .set_rgb_power_timeouts(
+                context::current(),
+                self.route.clone(),
+                self.idle_s,
+                self.sleep_s,
+            )
+            .await
+    }
+
+    fn deliver(self, outcome: Result<Self::Answer, Unavailable>, updates: &UpdateSender) {
+        let result = match outcome {
+            Ok(result) => result,
+            Err(_) => Err(WriteError::AgentUnavailable),
+        };
+        let _ = updates.send(GuiUpdate::RgbPowerWritten {
+            key: self.key,
+            result,
+        });
     }
 }
 
@@ -1143,6 +1206,8 @@ macro_rules! commands {
 commands! {
     SetDpi,
     SetLighting,
+    ReadKeyboardLighting,
+    SetRgbPowerTimeouts,
     SetLight,
     SetLightManualPower,
     SetSmartShift,

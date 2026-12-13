@@ -219,6 +219,8 @@ pub struct AppState {
     duration_steps: DurationSteps,
     /// Sender to the IPC client thread. The agent owns the hook and device I/O.
     ipc_commands: mpsc::UnboundedSender<crate::services::ipc::Command>,
+    /// Last `0x8040` / `0x8071` power read, keyed by the device config key.
+    keyboard_lighting: BTreeMap<String, lighting::KeyboardLightingCache>,
     /// Camera-consent poll started by an in-app macOS prompt. The app-state
     /// entity owns it because permission can resolve after the initiating view
     /// or window closes; dropping the entity at process shutdown cancels it.
@@ -269,6 +271,7 @@ impl AppState {
             state.load_current_easy_switch(cx);
             state.load_current_disable_keys(cx);
             state.load_current_onboard(cx);
+            state.load_keyboard_lighting();
         });
     }
 
@@ -331,6 +334,7 @@ impl AppState {
             disable_keys_reads: DisableKeysReads::default(),
             next_disable_keys_request_id: 0,
             ipc_commands,
+            keyboard_lighting: BTreeMap::new(),
             #[cfg(target_os = "macos")]
             camera_permission_poll: None,
         };

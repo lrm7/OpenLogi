@@ -32,9 +32,9 @@ use openlogi_ipc::transport;
 use openlogi_ipc::{
     ActionRingCommandError, ActionRingInvocation, Agent, AgentSnapshot, AgentStatus,
     BacklightObservation, ClientKind, ConfigReloadError, FlowIdentity, FlowPairTarget,
-    FlowPairingCommandError, Generation, Identity, LockKeyObservation, MonitorEvent,
-    NoticeObservation, Observation, PROTOCOL_VERSION, PairingCommandError, PairingFailure,
-    PairingUpdate, RingObservation, SavedConfig, SavedConfigVerdict,
+    FlowPairingCommandError, Generation, Identity, KeyboardLightingReading, LockKeyObservation,
+    MonitorEvent, NoticeObservation, Observation, PROTOCOL_VERSION, PairingCommandError,
+    PairingFailure, PairingUpdate, RingObservation, SavedConfig, SavedConfigVerdict,
 };
 use succession::Compat;
 
@@ -216,6 +216,26 @@ impl Agent for AgentServer {
         lighting: Lighting,
     ) -> Result<(), WriteError> {
         self.shared.device(&route).lighting(&lighting)?.wait().await
+    }
+
+    async fn read_keyboard_lighting(
+        self,
+        _: Context,
+        route: DeviceRoute,
+    ) -> Result<KeyboardLightingReading, WriteError> {
+        self.shared.read_keyboard_lighting(&route).await
+    }
+
+    async fn set_rgb_power_timeouts(
+        self,
+        _: Context,
+        route: DeviceRoute,
+        idle_s: Option<u16>,
+        sleep_s: Option<u16>,
+    ) -> Result<(), WriteError> {
+        self.shared
+            .set_rgb_power_timeouts(&route, idle_s, sleep_s)
+            .await
     }
 
     async fn set_smartshift(

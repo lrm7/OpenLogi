@@ -22,6 +22,7 @@ mod function_key;
 mod gestures;
 mod identity;
 mod key_trigger;
+mod keyboard_layout;
 mod migrate;
 mod per_app;
 mod per_device;
@@ -51,15 +52,21 @@ pub use flow::{
 pub use function_key::FunctionKey;
 pub use identity::canonical_device_key;
 pub use key_trigger::{KeyModifiers, KeyTrigger, KeyboardConfig, ParseTriggerError};
+pub use keyboard_layout::{
+    KeyboardFormat, KeyboardIdentity, KeyboardLayoutSetting, LayoutResolution, TIMEOUT_NEVER,
+    detect_keyboard_format, power_timeouts_ordered, resolve_keyboard_layout,
+    shows_rgb_effects_v4_panel,
+};
 pub use per_device::LightingConfigMatch;
 pub use revision::ConfigRevision;
 pub use settings::LightSettings;
 pub use settings::{
     AppIcon, AppSettings, Appearance, AssetSourcePreference, CameraControls, CameraStreamMode,
     DeviceViewMode, GKeyOwner, GamingKeyMode, GlideShape, Lighting, LightingEffect, LightingZone,
-    MomentumParams, MomentumScrolling, MouseProfileTarget, OnboardMemory,
-    SMARTSHIFT_AUTO_DISENGAGE_DEFAULT, SMARTSHIFT_MIN_AUTO_DISENGAGE, ScrollResolution, SmartShift,
-    ThumbwheelSensitivity, UiScale, VerticalScrollSensitivity, WheelMode,
+    MomentumParams, MomentumScrolling, MouseProfileTarget, OnboardMemory, PerKeyBase,
+    PerKeyLighting, SMARTSHIFT_AUTO_DISENGAGE_DEFAULT, SMARTSHIFT_MIN_AUTO_DISENGAGE,
+    ScrollResolution, SmartShift, ThumbwheelSensitivity, UiScale, VerticalScrollSensitivity,
+    WheelMode,
 };
 
 use crate::app::AppAliases;
@@ -69,6 +76,11 @@ use crate::binding::{Binding, ButtonId, GestureDirection};
 /// The schema version the current build produces. Bumped whenever the
 /// persisted shape or enum vocabulary changes; readers inspect this value
 /// before consuming the rest of the file.
+///
+/// v14 adds the G915 X board choice (`layout`, default `auto`), optional
+/// per-key colors on `lighting`, and the app-wide saved lighting colors.
+/// Older files omit them. The bump makes a v13 build refuse a file that
+/// stores them at the version check.
 ///
 /// v13 adds the keyboard's HID++ `0x8040` brightness and the live `0x8071`
 /// idle and sleep timeouts (`hardware_brightness`, `idle_timeout_s`,
@@ -145,7 +157,7 @@ use crate::binding::{Binding, ButtonId, GestureDirection};
 /// next save; [`Config::load_from_path`] accepts supported versions `1` through
 /// [`SCHEMA_VERSION`] so an invalid or forward file fails loudly instead of
 /// silently losing bindings.
-pub const SCHEMA_VERSION: u32 = 13;
+pub const SCHEMA_VERSION: u32 = 14;
 
 /// Top-level config document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
