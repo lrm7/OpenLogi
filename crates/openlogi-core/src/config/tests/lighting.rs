@@ -3,6 +3,30 @@
 use super::*;
 
 #[test]
+fn per_key_colors_roundtrip_with_string_toml_keys() {
+    let mut cfg = Config::default();
+    let mut per_key = PerKeyLighting::default();
+    per_key.keys.insert(1, "ff3b30".parse().expect("valid hex"));
+    per_key.base = PerKeyBase::Off;
+    cfg.set_lighting(
+        "g915x",
+        Lighting {
+            per_key: Some(per_key),
+            ..Lighting::default()
+        },
+    );
+    let restored = write_and_read(&cfg);
+    let color: crate::color::Rgb = "ff3b30".parse().expect("valid hex");
+    let keys = &restored
+        .lighting("g915x")
+        .expect("lighting")
+        .per_key
+        .expect("per key")
+        .keys;
+    assert_eq!(keys.get(&1), Some(&color));
+}
+
+#[test]
 fn lighting_roundtrips_per_device() {
     let mut cfg = Config::default();
     cfg.set_lighting(

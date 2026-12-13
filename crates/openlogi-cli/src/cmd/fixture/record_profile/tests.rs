@@ -459,6 +459,24 @@ impl Agent for TestAgent {
         unreachable!("profile capture must not drive the Actions Ring")
     }
 
+    async fn read_keyboard_lighting(
+        self,
+        _: TarpcContext,
+        _: openlogi_core::hid::DeviceRoute,
+    ) -> Result<openlogi_ipc::KeyboardLightingReading, WriteError> {
+        unreachable!("profile capture must not read keyboard lighting")
+    }
+
+    async fn set_rgb_power_timeouts(
+        self,
+        _: TarpcContext,
+        _: openlogi_core::hid::DeviceRoute,
+        _: Option<u16>,
+        _: Option<u16>,
+    ) -> Result<(), WriteError> {
+        unreachable!("profile capture must not write power timeouts")
+    }
+
     async fn reload_saved_config(
         self,
         _: TarpcContext,

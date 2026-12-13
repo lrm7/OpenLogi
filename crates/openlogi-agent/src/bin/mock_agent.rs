@@ -1106,6 +1106,32 @@ impl Agent for MockAgent {
         Ok(())
     }
 
+    async fn read_keyboard_lighting(
+        self,
+        _: Context,
+        _route: DeviceRoute,
+    ) -> Result<openlogi_ipc::KeyboardLightingReading, WriteError> {
+        // The G915 X screenshots show a keyboard at 25% with the firmware
+        // still on dim-after-1-min, off-after-5-min, while the saved pills
+        // can differ.
+        Ok(openlogi_ipc::KeyboardLightingReading {
+            brightness_percent: Some(25),
+            idle_s: 60,
+            sleep_s: 300,
+        })
+    }
+
+    async fn set_rgb_power_timeouts(
+        self,
+        _: Context,
+        route: DeviceRoute,
+        idle_s: Option<u16>,
+        sleep_s: Option<u16>,
+    ) -> Result<(), WriteError> {
+        info!(%route, ?idle_s, ?sleep_s, "set_rgb_power_timeouts");
+        Ok(())
+    }
+
     async fn set_smartshift(
         self,
         _: Context,

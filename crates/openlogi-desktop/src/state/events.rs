@@ -83,6 +83,8 @@ pub(crate) enum StateEvent {
     OnboardChanged(DeviceKey),
     /// Device or standalone-light settings changed.
     LightingChanged(DeviceKey),
+    /// A keyboard-brightness or power-timeout read landed.
+    KeyboardLightingChanged(DeviceKey),
     /// Camera settings or activity changed.
     CameraChanged,
     /// Host camera-permission status may have changed.
@@ -124,6 +126,7 @@ impl StateEvent {
             | Self::DisableKeysChanged(key)
             | Self::OnboardChanged(key)
             | Self::LightingChanged(key)
+            | Self::KeyboardLightingChanged(key)
             | Self::DeviceConfigChanged(key) => Some(key),
             Self::AgentChanged
             | Self::ForegroundChanged
@@ -285,6 +288,7 @@ impl AppState {
             | StateEvent::DisableKeysChanged(_)
             | StateEvent::OnboardChanged(_)
             | StateEvent::LightingChanged(_)
+            | StateEvent::KeyboardLightingChanged(_)
             | StateEvent::CameraChanged
             | StateEvent::CameraPermissionChanged
             | StateEvent::DeviceConfigChanged(_)

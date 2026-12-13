@@ -1145,7 +1145,7 @@ fn device_settings_payloads() {
             brightness: 80,
             ..Lighting::default()
         },
-        "01063830303066665000fb881364ff01000000",
+        "01063830303066665000fb881364ff0100000000",
     );
 
     assert_wire(

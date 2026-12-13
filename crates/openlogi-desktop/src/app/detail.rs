@@ -152,7 +152,7 @@ pub(super) fn detail_content(
             cx,
         )
         .into_any_element(),
-        DetailTab::Lighting => lighting_tab(panels.lighting_panel).into_any_element(),
+        DetailTab::Lighting => lighting_tab(panels.lighting_panel, cx).into_any_element(),
         DetailTab::Camera => camera_tab(
             panels.camera_preview,
             panels.camera_presets,
@@ -845,7 +845,18 @@ fn audio_tab(audio_panel: &gpui::Entity<AudioPanel>) -> impl IntoElement {
 /// untitled card — the rail already names the page "Lighting", so a card
 /// title would only repeat it. Shown when the device reports a lighting
 /// capability — see [`DetailTab::tabs_for`].
-fn lighting_tab(lighting_panel: &gpui::Entity<LightingPanel>) -> impl IntoElement {
+fn lighting_tab(lighting_panel: &gpui::Entity<LightingPanel>, cx: &gpui::App) -> impl IntoElement {
+    let v4 = AppState::try_read(cx)
+        .and_then(AppState::current_record)
+        .is_some_and(crate::features::lighting::g915::shows_panel);
+    if v4 {
+        return tab_body(
+            DetailTab::Lighting,
+            ContentWidth::ExtraLarge,
+            lighting_panel.clone(),
+        )
+        .into_any_element();
+    }
     tab_body(
         DetailTab::Lighting,
         ContentWidth::Small,
@@ -855,6 +866,7 @@ fn lighting_tab(lighting_panel: &gpui::Entity<LightingPanel>) -> impl IntoElemen
             lighting_panel.clone().into_any_element(),
         ),
     )
+    .into_any_element()
 }
 
 /// Camera tab: the live webcam preview over the lens controls that frame it,
@@ -973,6 +985,9 @@ fn device_tab(
     let host_switch_keyboard = AppState::try_read(cx)
         .and_then(AppState::current_record)
         .is_some_and(DeviceRecord::is_host_switch_keyboard);
+    let v4_lighting = AppState::try_read(cx)
+        .and_then(AppState::current_record)
+        .is_some_and(crate::features::lighting::g915::shows_panel);
     let show_disable_keys = AppState::try_read(cx)
         .and_then(AppState::current_record)
         .and_then(|record| record.capabilities)
@@ -1001,6 +1016,9 @@ fn device_tab(
                 ))
             })
             .child(configuration_card(pal, cx))
+            .when(v4_lighting, |column| {
+                column.child(crate::features::lighting::g915::device_cards(pal, cx))
+            })
             .children(show_disable_keys.then(|| disable_keys_panel.clone())),
     )
 }

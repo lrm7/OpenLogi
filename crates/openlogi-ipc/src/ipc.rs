@@ -196,8 +196,11 @@ pub use succession::Identity;
 ///      button or an Actions Ring slot.
 /// v47: `Lighting` gains `effect`, `effect_period_ms`, `effect_intensity`,
 ///      `effect_saturation`, `effect_direction`, `effect_form`, `effect_ramp`
-///      and `zones` after `brightness`. A v46 peer does not have them.
-///      `LightingEffect` and `LightingZone` are append-only.
+///      and `zones` after `brightness`, then `per_key` (`None` is one zero
+///      byte). A v46 peer does not have them. `LightingEffect`,
+///      `LightingZone` and `PerKeyLighting` are append-only.
+///      `read_keyboard_lighting` and `set_rgb_power_timeouts` are appended.
+///      `KeyboardLightingReading` is new.
 pub const PROTOCOL_VERSION: u32 = 47;
 
 /// Environment variable through which the agent hands a supervised helper the
@@ -1267,4 +1270,33 @@ pub trait Agent {
     /// held trigger cancels instead of choosing the slot last reported by
     /// [`Agent::action_ring_hover`].
     async fn action_ring_unhover(session_id: u64) -> Result<(), ActionRingCommandError>;
+
+    /// Read the keyboard's own brightness (`0x8040`, read only) and the live
+    /// `0x8071` idle and sleep timeouts. Nothing is stored on the keyboard.
+    async fn read_keyboard_lighting(
+        route: DeviceRoute,
+    ) -> Result<KeyboardLightingReading, WriteError>;
+
+    /// Replace the live idle and sleep timeouts. `None` keeps the value the
+    /// keyboard has. Sleep has to be at least idle, counting from the last
+    /// key. This does not call `set_nv_config`.
+    async fn set_rgb_power_timeouts(
+        route: DeviceRoute,
+        idle_s: Option<u16>,
+        sleep_s: Option<u16>,
+    ) -> Result<(), WriteError>;
+}
+
+/// The keyboard brightness and power timeouts a lighting panel shows.
+/// Brightness is a percent of the `0x8040` range. `None` means the read of
+/// brightness failed and the timeouts still arrived. Both timeouts count
+/// from the last key. `65535` is never.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyboardLightingReading {
+    /// `0x8040` brightness as a percent, when that read succeeded.
+    pub brightness_percent: Option<u8>,
+    /// Seconds from the last key until the lights dim.
+    pub idle_s: u16,
+    /// Seconds from the last key until the lights go off.
+    pub sleep_s: u16,
 }

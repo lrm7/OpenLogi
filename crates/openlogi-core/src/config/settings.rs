@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use az::SaturatingAs;
 use nutype::nutype;
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::binding::ButtonId;
 use crate::color::Rgb;
@@ -316,6 +317,10 @@ pub struct AppSettings {
     /// Logi Options+; off switches instantly. Only macOS reads it.
     #[serde(default = "default_true")]
     pub animate_desktop_switch: bool,
+    /// Colors the per-key page can reuse on any keyboard. At most twelve.
+    /// Empty is the default and stays out of the file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lighting_saved_colors: Vec<Rgb>,
 }
 
 const SENSITIVITY_MIN: u8 = 1;
@@ -523,6 +528,7 @@ impl Default for AppSettings {
             low_battery_notifications: true,
             lock_key_notifications: true,
             animate_desktop_switch: true,
+            lighting_saved_colors: Vec::new(),
         }
     }
 }
@@ -760,6 +766,81 @@ impl LightingEffect {
     }
 }
 
+/// What the keys without their own color do while per-key colors are on.
+/// Animated bases are not offered: the base is a solid color or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PerKeyBase {
+    /// Paint those keys with [`PerKeyLighting::base_color`].
+    #[default]
+    Static,
+    /// Leave those keys dark.
+    Off,
+}
+
+/// Colors for individual keys, kept beside the host effect.
+///
+/// The map is a preview and a saved choice. Writing one key at a time through
+/// `0x8081` waits until the key ids are confirmed on the hardware, so this
+/// block is not sent as a per-key frame.
+///
+/// Field order is wire format: this rides inside [`Lighting`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerKeyLighting {
+    /// Key id to color. Ids `1`–`111` are the HID usage minus 3. Ids
+    /// `180`–`188` are the full-size G keys, provisional until a device read
+    /// confirms them. Modifier preview ids `221`–`228` stay on this side of
+    /// the wire and are not a device write. TOML map keys arrive as strings,
+    /// so the id is parsed rather than read as a bare integer.
+    #[serde(
+        default,
+        serialize_with = "serialize_key_colors",
+        deserialize_with = "deserialize_key_colors"
+    )]
+    pub keys: BTreeMap<u16, Rgb>,
+    /// Color of the keys that are not in [`Self::keys`].
+    #[serde(default)]
+    pub base: PerKeyBase,
+    /// The solid color used when [`Self::base`] is [`PerKeyBase::Static`].
+    #[serde(default = "default_lighting_color")]
+    pub base_color: Rgb,
+}
+
+fn serialize_key_colors<S>(keys: &BTreeMap<u16, Rgb>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    let raw: BTreeMap<String, &Rgb> = keys
+        .iter()
+        .map(|(id, color)| (id.to_string(), color))
+        .collect();
+    raw.serialize(serializer)
+}
+
+fn deserialize_key_colors<'de, D>(deserializer: D) -> Result<BTreeMap<u16, Rgb>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = BTreeMap::<String, Rgb>::deserialize(deserializer)?;
+    raw.into_iter()
+        .map(|(key, color)| {
+            let id = key.parse::<u16>().map_err(D::Error::custom)?;
+            Ok((id, color))
+        })
+        .collect()
+}
+
+impl Default for PerKeyLighting {
+    fn default() -> Self {
+        Self {
+            keys: BTreeMap::new(),
+            base: PerKeyBase::Static,
+            base_color: default_lighting_color(),
+        }
+    }
+}
+
 /// Optional logo-zone overrides. An absent field inherits the primary effect.
 ///
 /// Crosses the agent↔GUI IPC inside [`Lighting`], so field order is wire
@@ -879,6 +960,11 @@ pub struct Lighting {
     /// Per-zone overrides. Only the logo is modelled.
     #[serde(default)]
     pub zones: LightingZones,
+    /// Colors painted on individual keys. Absent means the effect covers
+    /// every key. Always present on the wire (`None` is one zero byte) so a
+    /// peer does not stop early; TOML omits `None` on its own.
+    #[serde(default)]
+    pub per_key: Option<PerKeyLighting>,
 }
 
 /// Persisted settings for a standalone light such as Logitech Litra.
@@ -988,6 +1074,7 @@ impl Default for Lighting {
             effect_form: 0,
             effect_ramp: 0,
             zones: LightingZones::default(),
+            per_key: None,
         }
     }
 }

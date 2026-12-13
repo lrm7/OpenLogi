@@ -24,9 +24,10 @@ const FEATURE: u16 = 0x8071;
 pub struct RgbPowerTimeouts {
     /// Flags the device reported. A write sends these back unchanged.
     pub flags: u16,
-    /// Seconds from the last activity until power-save. `0xFFFF` is never.
+    /// Seconds from the last key until the lights dim. `0xFFFF` is never.
     pub idle_s: u16,
-    /// Seconds in power-save until the lights go off. `0xFFFF` is never.
+    /// Seconds from the last key until the lights go off. `0xFFFF` is never.
+    /// A finite value has to be at least [`Self::idle_s`].
     pub sleep_s: u16,
     /// `full`, `power-save`, or `off` when function 8 answered.
     pub mode: Option<&'static str>,
@@ -97,6 +98,14 @@ async fn write(
         .get_power_mode_config()
         .await
         .map_err(|error| classify_hidpp_error(error, HidppOperation::Lighting, FEATURE))?;
+    let resolved_idle = idle_s.unwrap_or(current.no_activity_timeout_to_power_save);
+    let resolved_sleep = sleep_s.unwrap_or(current.no_activity_timeout_to_off);
+    if !openlogi_core::config::power_timeouts_ordered(resolved_idle, resolved_sleep) {
+        return Err(WriteError::Hidpp(
+            "sleep timeout must be at least the idle timeout, counting from the last key; idle never requires sleep never"
+                .to_string(),
+        ));
+    }
     let next = current.with_timeouts(idle_s, sleep_s);
     if next != current {
         info!(
@@ -285,5 +294,19 @@ mod tests {
 
         assert!(error.to_string().contains("idle"), "{error}");
         assert!(keyboard.lock().unwrap().writes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_sleep_shorter_than_idle_without_writing() {
+        let keyboard = Arc::new(Mutex::new(Keyboard::g915()));
+        let shared = channel(&keyboard).await;
+
+        let error = set_rgb_power_timeouts_on(&shared, None, Some(30))
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("sleep"), "{error}");
+        assert!(keyboard.lock().unwrap().writes.is_empty());
+        assert_eq!(keyboard.lock().unwrap().sleep_s, 300);
     }
 }

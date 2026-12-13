@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::button_map::{deserialize_button_map, deserialize_button_maps_by_app};
+use super::keyboard_layout::KeyboardLayoutSetting;
 use super::settings::{
     CameraControls, CameraStreamMode, GKeyOwner, GamingKeyMode, GestureOwner, LightSettings,
     Lighting, MomentumScrolling, OnboardMemory, ScrollResolution, SmartShift,
@@ -290,12 +291,14 @@ pub struct DeviceConfig {
     /// keyboard's value alone. Re-applied on reconnect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware_brightness: Option<u16>,
-    /// Seconds until the keyboard's own power-save (`0x8071`, live config).
-    /// `None` leaves the keyboard's value. Not written to EEPROM.
+    /// Seconds from the last key until the lights dim (`0x8071`, live config).
+    /// `None` leaves the keyboard's value. `65535` means never. Not written
+    /// to EEPROM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_s: Option<u16>,
-    /// Seconds in power-save until the lights go off. `65535` means never.
-    /// `None` leaves the keyboard's value. Not written to EEPROM.
+    /// Seconds from the last key until the lights go off. `65535` means never.
+    /// A finite value has to be at least [`Self::idle_timeout_s`]. `None`
+    /// leaves the keyboard's value. Not written to EEPROM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleep_timeout_s: Option<u16>,
     /// Per-device standalone-light settings. Separate from [`Self::lighting`],
@@ -426,6 +429,10 @@ pub struct DeviceConfig {
     /// keyboard.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub g_key_profile_names: BTreeMap<GKeyProfile, String>,
+    /// Which board the lighting tab draws. `auto` detects a G915 X and is
+    /// omitted from the file.
+    #[serde(default, skip_serializing_if = "KeyboardLayoutSetting::is_auto")]
+    pub layout: KeyboardLayoutSetting,
 }
 
 impl DeviceConfig {
@@ -543,6 +550,7 @@ impl Default for DeviceConfig {
             g_key_owner: GKeyOwner::Keyboard,
             gaming_key_mode: GamingKeyMode::Profiles,
             g_key_profile_names: BTreeMap::new(),
+            layout: KeyboardLayoutSetting::Auto,
         }
     }
 }
@@ -725,6 +733,8 @@ struct RawDeviceConfig {
     gaming_key_mode: GamingKeyMode,
     #[serde(default)]
     g_key_profile_names: BTreeMap<GKeyProfile, String>,
+    #[serde(default)]
+    layout: KeyboardLayoutSetting,
     #[serde(default = "default_true")]
     enabled: bool,
     #[serde(default)]
@@ -802,6 +812,7 @@ impl From<RawDeviceConfig> for DeviceConfig {
             g_key_owner: raw.g_key_owner,
             gaming_key_mode: raw.gaming_key_mode,
             g_key_profile_names: raw.g_key_profile_names,
+            layout: raw.layout,
         }
     }
 }
