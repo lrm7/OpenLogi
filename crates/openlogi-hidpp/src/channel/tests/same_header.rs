@@ -165,6 +165,40 @@ fn an_unanswered_header_frees_after_the_grace() {
     });
 }
 
+/// A write the transport rejected, on the path the arrival trigger uses, does
+/// not reserve its header. The retry would otherwise sit out
+/// [`STALE_REPLY_GRACE`] before the same register write could leave.
+#[test]
+fn a_rejected_write_frees_its_header_for_an_immediate_retry() {
+    futures::executor::block_on(async {
+        let (raw, handle) = MockRawHidChannel::new();
+        handle.fail_writes();
+        let channel = channel_with_reader(raw).await;
+
+        let err = channel
+            .send_releasing_rejected_write(short_msg(0x10), |_| true, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ChannelError::Implementation(_)));
+        assert_eq!(stale_len(&channel), 0, "a rejected write holds no header");
+
+        handle.allow_writes();
+        let reply = short_msg(0x11);
+        handle.queue_response(reply);
+        let started = std::time::Instant::now();
+        let actual = channel
+            .send_with_timeout(short_msg(0x10), |_| true, Duration::from_millis(50))
+            .await
+            .expect("the header is free, so the retry does not wait out the grace");
+        assert!(
+            started.elapsed() < STALE_REPLY_GRACE,
+            "the retry waited {:?}",
+            started.elapsed()
+        );
+        assert_eq!(actual, reply);
+    });
+}
+
 /// A request whose write fails is abandoned like one that timed out: the
 /// transport's error does not prove the report never reached the device, so
 /// its header stays reserved until a reply it may have provoked is discarded.

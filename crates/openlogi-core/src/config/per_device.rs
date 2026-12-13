@@ -1,5 +1,5 @@
 //! One device's stored settings, a field at a time: the getters and setters
-//! that address a [`DeviceConfig`](super::DeviceConfig) entry by its config key.
+//! that address a [`DeviceConfig`] entry by its config key.
 //!
 //! A getter answers for a device with no entry the way a fresh entry would, and
 //! a setter creates the entry it needs. Settings with rules of their own live
@@ -9,15 +9,85 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    CameraControls, CameraStreamMode, Config, DeviceIdentity, DisableKey, GKeyOwner, GamingKeyMode,
-    LightSettings, Lighting, MomentumScrolling, OnboardMemory, ScrollResolution, SmartShift,
-    ThumbwheelSensitivity,
+    CameraControls, CameraStreamMode, Config, DeviceConfig, DeviceIdentity, DisableKey, GKeyOwner,
+    GamingKeyMode, LightSettings, Lighting, MomentumScrolling, OnboardMemory, ScrollResolution,
+    SmartShift, ThumbwheelSensitivity,
 };
 use crate::binding::{
     Action, ActionRingConfig, ActionRingIcon, ActionRingSize, ActionRingSlot, Binding, ButtonId,
     GKeyProfile, GamingLayout, KeypadPage, RingAction, default_binding_on,
 };
+use crate::device_order::PhysicalDeviceKey;
 use crate::hid::{Dpi, PointerSpeed, ReportRate};
+
+/// Where a device's lighting block was found, or why it was not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LightingConfigMatch<'a> {
+    /// A block to apply. `via_identity` is set when it lives on the device's
+    /// `serial:` or `unit:` key rather than on `resolved_key`.
+    Matched {
+        /// The key the block is stored under.
+        key: &'a str,
+        /// The block that wins, link override included.
+        lighting: &'a Lighting,
+        /// The link override won over the device block.
+        link_override: bool,
+        /// The block was found through the device's own identity.
+        via_identity: bool,
+    },
+    /// The entry that holds this device's settings has management turned off.
+    Disabled {
+        /// The key that says so.
+        key: &'a str,
+    },
+    /// Nothing in the file names this device.
+    NoEntry,
+    /// An entry names the device and does not contain a lighting block.
+    NoLighting {
+        /// The key that was checked.
+        key: &'a str,
+    },
+}
+
+impl LightingConfigMatch<'_> {
+    /// A stable reason for a log line.
+    #[must_use]
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Matched {
+                link_override: true,
+                ..
+            } => "matched link override",
+            Self::Matched {
+                via_identity: true, ..
+            } => "matched device identity",
+            Self::Matched { .. } => "matched",
+            Self::Disabled { .. } => "device disabled",
+            Self::NoEntry => "no device entry",
+            Self::NoLighting { .. } => "entry has no lighting block",
+        }
+    }
+}
+
+fn matched<'a>(
+    key: &'a str,
+    device: &'a DeviceConfig,
+    route_key: &str,
+    lighting: &'a Lighting,
+    via_identity: bool,
+) -> LightingConfigMatch<'a> {
+    let link_override = device
+        .links
+        .get(route_key)
+        .and_then(|link| link.overrides.lighting.as_ref())
+        .is_some();
+    LightingConfigMatch::Matched {
+        key,
+        lighting,
+        link_override,
+        via_identity,
+    }
+}
 
 impl Config {
     /// The bindings stored for `device_key` as they were committed, or an
@@ -635,11 +705,85 @@ impl Config {
             .scroll_resolution = resolution;
     }
 
+    /// The entry stored under `device_key`, or under a key that differs only
+    /// by ASCII case. Inventory keys are lowercased; a hand-edited key is not.
+    #[must_use]
+    pub fn device_entry<'a>(&'a self, device_key: &str) -> Option<(&'a str, &'a DeviceConfig)> {
+        if let Some((stored, device)) = self.devices.get_key_value(device_key) {
+            return Some((stored.as_str(), device));
+        }
+        self.devices.iter().find_map(|(stored, device)| {
+            stored
+                .eq_ignore_ascii_case(device_key)
+                .then_some((stored.as_str(), device))
+        })
+    }
+
     /// Whether OpenLogi manages `device_key` at all (capture + volatile
-    /// re-apply). Unconfigured devices are managed.
+    /// re-apply). Unconfigured devices are managed. The lookup is the one
+    /// [`Self::device_entry`] uses.
     #[must_use]
     pub fn device_enabled(&self, device_key: &str) -> bool {
-        self.devices.get(device_key).is_none_or(|d| d.enabled)
+        self.device_entry(device_key)
+            .is_none_or(|(_, device)| device.enabled)
+    }
+
+    /// The lighting block that applies to a device, and why a miss is a miss.
+    ///
+    /// `resolved_key` is what [`Self::resolve_device_key`] returned. A block
+    /// stored on the device's `serial:` or `unit:` key still matches when
+    /// that is not the resolved key, including when the stored key differs
+    /// only by case.
+    #[must_use]
+    pub fn match_lighting<'a>(
+        &'a self,
+        resolved_key: &str,
+        route_key: &str,
+        serial: Option<&str>,
+        unit_id: [u8; 4],
+    ) -> LightingConfigMatch<'a> {
+        let direct = self.device_entry(resolved_key);
+        let identity = self.identity_lighting_entry(serial, unit_id);
+        if let Some((key, device)) = direct
+            && !device.enabled
+        {
+            return LightingConfigMatch::Disabled { key };
+        }
+        if let Some((key, device)) = direct
+            && let Some(lighting) = device.effective_lighting(route_key)
+        {
+            return matched(key, device, route_key, lighting, false);
+        }
+        let same_entry = match (direct, identity) {
+            (Some((direct_key, _)), Some((identity_key, _))) => {
+                direct_key.eq_ignore_ascii_case(identity_key)
+            }
+            _ => false,
+        };
+        if !same_entry && let Some((key, device)) = identity {
+            if !device.enabled {
+                return LightingConfigMatch::Disabled { key };
+            }
+            if let Some(lighting) = device.effective_lighting(route_key) {
+                return matched(key, device, route_key, lighting, true);
+            }
+        }
+        if let Some((key, _)) = direct.or(identity) {
+            return LightingConfigMatch::NoLighting { key };
+        }
+        LightingConfigMatch::NoEntry
+    }
+
+    fn identity_lighting_entry<'a>(
+        &'a self,
+        serial: Option<&str>,
+        unit_id: [u8; 4],
+    ) -> Option<(&'a str, &'a DeviceConfig)> {
+        self.devices.iter().find_map(|(key, device)| {
+            PhysicalDeviceKey::parse(key)
+                .is_some_and(|parsed| parsed.names_identity(serial, unit_id))
+                .then_some((key.as_str(), device))
+        })
     }
 
     /// Enable or disable OpenLogi's management of `device_key`.
@@ -741,7 +885,7 @@ impl Config {
 
     /// Whether `device_key`'s main wheel is smoothed through its diverted
     /// HID++ reports
-    /// ([`DeviceConfig::smooth_wheel`](super::DeviceConfig::smooth_wheel)).
+    /// ([`DeviceConfig::smooth_wheel`]).
     /// Unconfigured devices keep a native wheel.
     #[must_use]
     pub fn smooth_wheel(&self, device_key: &str) -> bool {

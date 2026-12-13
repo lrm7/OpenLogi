@@ -515,8 +515,8 @@ pub(crate) fn stop_for_current_publication(
     }
 }
 
-/// Stop a session whose liveness ping found its channel dead, and report the
-/// channel so inventory replaces it. Otherwise inventory keeps publishing it
+/// Stop a session that has seen its channel die, and report the channel so
+/// inventory replaces it. Otherwise inventory keeps publishing it
 /// until its own probes fail twice, and the restarted session would arm on
 /// the same dead channel (#2020).
 ///
@@ -524,6 +524,10 @@ pub(crate) fn stop_for_current_publication(
 /// channel on its next pass, so the restore waits for the replacement. Writing
 /// it through the silent channel would hold that channel open, one write
 /// timeout per control, while inventory tries to reopen the device.
+///
+/// The capture monitor no longer calls this on a timer. A root ping was the
+/// only production caller, and that ping reset the firmware idle counter.
+#[cfg(test)]
 pub(crate) fn stop_for_dead_channel(
     registry: &ChannelRegistry,
     dead: &SharedChannel,

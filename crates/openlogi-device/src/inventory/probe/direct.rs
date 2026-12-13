@@ -17,6 +17,29 @@ use crate::inventory::mappings::{
     direct_identity_kind, normalize_serial_number, resolve_device_kind, unit_id_is_physical,
 };
 
+/// A known-online direct device on a recovery pass. The channel is still
+/// connected; the last snapshot is republished without a feature ping.
+fn spared_direct(info: &NodeInfo, prior: &PairedDevice) -> NodeProbe {
+    debug!(
+        vid = format_args!("{:04x}", info.vendor_id),
+        pid = format_args!("{:04x}", info.product_id),
+        "recovery left a known-online direct device untouched"
+    );
+    NodeProbe {
+        inventory: Some(DeviceInventory {
+            receiver: ReceiverInfo {
+                name: info.name.clone(),
+                vendor_id: info.vendor_id,
+                product_id: info.product_id,
+                unique_id: None,
+            },
+            paired: vec![prior.clone()],
+        }),
+        verdict: ProbeVerdict::Healthy { complete: true },
+        outcomes: vec![seen(Some(CacheKey::Direct(info.id.clone())))],
+    }
+}
+
 /// Prefer the device's own HID++ marketing name over the host HID collection
 /// label. Windows Bluetooth frequently exposes only a generic `"Mouse"`, while
 /// feature `0x0005` carries the real model name (for example MX Master 2S).
@@ -91,6 +114,9 @@ pub(super) async fn probe_direct(
             "channel disconnected — failed probe, keeping last-known identity"
         );
         return failed_probe(info);
+    }
+    if let Some(prior) = pass.spared.get(&DIRECT_DEVICE_INDEX) {
+        return spared_direct(info, prior);
     }
     let id = CacheKey::Direct(info.id.clone());
     let cached = pass.cache.get(&id);

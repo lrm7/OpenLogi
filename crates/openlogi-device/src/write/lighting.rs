@@ -18,7 +18,7 @@ use hidpp::{
     nibble::U4,
     protocol::v20::{self, Hidpp20Error},
 };
-use tracing::debug;
+use tracing::{debug, info};
 
 use openlogi_core::config::{Lighting, LightingEffect};
 
@@ -33,7 +33,7 @@ use super::{
 
 mod rgb;
 
-pub use rgb::RgbControlLease;
+pub use rgb::{CachedResume, RgbControlLease};
 
 /// HID++ `PerKeyLighting` (`0x8080`) — streams each key's colour individually.
 /// Its feature *index* varies per device, so it's resolved at runtime.
@@ -197,6 +197,26 @@ pub enum HostLighting {
     HandBack,
 }
 
+/// Ripple's period, in milliseconds. The 5000 ms default of the other effects
+/// is outside this range.
+pub const RIPPLE_PERIOD_MIN: u16 = 2;
+/// Ripple's period, in milliseconds.
+pub const RIPPLE_PERIOD_MAX: u16 = 200;
+
+/// The period to send for `kind`. Ripple rejects anything outside
+/// [`RIPPLE_PERIOD_MIN`]..=[`RIPPLE_PERIOD_MAX`], including the shared 5000 ms
+/// default, and `0` asks the device for the period `getEffectInfo` reported.
+#[must_use]
+pub fn period_for_effect(kind: openlogi_core::config::LightingEffect, period_ms: u16) -> u16 {
+    if kind == openlogi_core::config::LightingEffect::Ripple
+        && !(RIPPLE_PERIOD_MIN..=RIPPLE_PERIOD_MAX).contains(&period_ms)
+    {
+        0
+    } else {
+        period_ms
+    }
+}
+
 /// `lighting` as the write to start. Off and `onboard` hand control back.
 /// Brightness `0` still paints black. A static colour with no logo override
 /// stays on the solid path. Anything else is an `0x8071` effect.
@@ -236,9 +256,11 @@ fn cluster_effect(
     RgbClusterEffect {
         kind,
         color,
-        period_ms: zone
-            .and_then(|zone| zone.period_ms)
-            .unwrap_or(lighting.effect_period_ms),
+        period_ms: period_for_effect(
+            kind,
+            zone.and_then(|zone| zone.period_ms)
+                .unwrap_or(lighting.effect_period_ms),
+        ),
         intensity: lighting.scale_intensity(
             zone.and_then(|zone| zone.intensity)
                 .unwrap_or(lighting.effect_intensity),
@@ -383,6 +405,34 @@ impl LightingWrite {
             }
             other => other,
         }
+    }
+
+    /// Claim and paint using a feature index the session already resolved.
+    ///
+    /// `expected_unit` is the unit ID on the lease already held for this
+    /// device. A different unit, or a unit that cannot be read, returns
+    /// before any `0x8071` write. Does not ask the root feature for
+    /// `0x8071`. A broken pipe, a timeout, or an index the device rejects
+    /// returns without a second try. The caller then uses [`Self::apply_on`].
+    /// [`CachedResume::ClaimHeld`] means the claim landed and the previous
+    /// flags could not be put back: record that lease, and still paint.
+    pub async fn resume_at_index(
+        self,
+        shared: &SharedChannel,
+        feature_index: u8,
+        expected_unit: Option<[u8; 4]>,
+        cancelled: impl Fn() -> bool,
+        available: impl Fn() -> bool,
+    ) -> Result<CachedResume, WriteError> {
+        rgb::resume_cached(
+            self,
+            shared,
+            feature_index,
+            expected_unit,
+            cancelled,
+            available,
+        )
+        .await
     }
 
     /// Paint through `0x8081`. With an `0x8071` effect engine the frame goes
@@ -541,6 +591,64 @@ pub async fn walk_per_key_zones(
         walk_per_key_zones_on(&shared, lit, observe).await
     })
     .await
+}
+
+/// A probed `0x8071` engine used to repaint the user's effect while the
+/// claim stays where it is. Brightness is the host scale, written volatile.
+pub struct HeldRgbPaint {
+    engine: rgb::RgbEngine,
+    lighting: Lighting,
+}
+
+impl HeldRgbPaint {
+    /// Read the clusters once. `None` when the device has no effect engine.
+    pub async fn open(
+        shared: &SharedChannel,
+        lighting: Lighting,
+    ) -> Result<Option<Self>, WriteError> {
+        let scope = held_scope();
+        let Some(engine) = rgb::probe(shared.channel(), shared.device_index(), &scope).await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self { engine, lighting }))
+    }
+
+    /// The lighting this paint was opened with.
+    #[must_use]
+    pub fn source(&self) -> &Lighting {
+        &self.lighting
+    }
+
+    /// Repaint at `percent` of the configured brightness. `100` is the user's
+    /// effect. Does not call `set_sw_control`, function 7, or `set_nv_config`.
+    pub async fn paint(&self, percent: u8) -> Result<(), WriteError> {
+        let mut lighting = self.lighting.clone();
+        lighting.brightness = dimmed_brightness(self.lighting.brightness, percent);
+        let prepared = host_lighting(&lighting);
+        let fallback = lighting.scaled_color();
+        self.engine
+            .repaint_held(&prepared, fallback, &held_scope())
+            .await
+    }
+}
+
+fn held_scope() -> WriteScope<impl Fn() -> bool, impl Fn() -> bool> {
+    WriteScope {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        cancelled: || false,
+        available: || true,
+    }
+}
+
+/// `configured` scaled by `percent`. A non-zero result stays at least 1.
+fn dimmed_brightness(configured: u8, percent: u8) -> u8 {
+    let percent = percent.min(100);
+    if configured == 0 || percent == 0 {
+        return 0;
+    }
+    let scaled = u16::from(configured) * u16::from(percent) / 100;
+    u8::try_from(scaled.max(1)).unwrap_or(1)
 }
 
 /// [`walk_per_key_zones`] on an existing channel.
@@ -795,6 +903,13 @@ impl PerKeyV2Target {
         // One request carries at most MAX_SINGLE_VALUE_ZONES ids and silently
         // ignores the rest, so the chunking is the caller's job.
         let feature = &self.feature;
+        info!(
+            index,
+            feature = "0x8081",
+            function = "set_rgb_zones_single_value",
+            zones = self.zones.len(),
+            "lighting write"
+        );
         for chunk in self.zones.chunks(MAX_SINGLE_VALUE_ZONES) {
             scope.check()?;
             retry_busy(scope, async || {
@@ -807,6 +922,14 @@ impl PerKeyV2Target {
             feature.frame_end(FramePersistence::Volatile, 0, 0).await
         })
         .await?;
+        info!(
+            index,
+            feature = "0x8081",
+            function = "frame_end",
+            zone_count = self.zones.len(),
+            persistence = "volatile",
+            "lighting write ok"
+        );
         debug!(
             index,
             zone_count = self.zones.len(),

@@ -6,13 +6,16 @@ use clap::{Args, ValueEnum};
 use openlogi_core::color::Rgb;
 use openlogi_core::config::{Lighting, LightingEffect, LightingZone};
 use openlogi_hid::LightingMethod;
-use openlogi_hid::write::{HostLighting, LightingWrite, host_lighting};
+use openlogi_hid::write::{
+    HostLighting, LightingWrite, RIPPLE_PERIOD_MAX, RIPPLE_PERIOD_MIN, host_lighting,
+    period_for_effect,
+};
 
 use super::select_device;
 
 const LIGHTING_FEATURES: &[u16] = &[0x8070, 0x8071, 0x8080, 0x8081];
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Method {
     /// Prefer 0x8070 then 0x8071 effects, falling back to 0x8081 then 0x8080.
     Auto,
@@ -37,8 +40,10 @@ impl From<Method> for LightingMethod {
 
 #[derive(Debug, Args)]
 pub struct LightingArgs {
-    /// Colour as `RRGGBB` hex (e.g. `ff0000` for red).
-    pub color: String,
+    /// Colour as `RRGGBB` hex (e.g. `ff0000` for red). Required for `static`,
+    /// `disabled`, `breathe`, and `ripple`. `cycle`, `wave`, and `onboard`
+    /// do not use one.
+    pub color: Option<String>,
 
     /// Run against the online device whose name contains this string
     /// (case-insensitive). Useful when several devices are connected.
@@ -94,8 +99,8 @@ fn parse_effect(name: &str) -> Result<LightingEffect, String> {
     })
 }
 
-pub async fn run(args: LightingArgs) -> Result<()> {
-    let color: Rgb = args.color.trim_start_matches('#').parse()?;
+/// Validate the flags and build the lighting they name. No device I/O.
+fn prepare(args: &LightingArgs) -> Result<Lighting> {
     let logo_color = match args.logo_color.as_deref() {
         Some(color) => Some(color.trim_start_matches('#').parse()?),
         None => None,
@@ -104,6 +109,21 @@ pub async fn run(args: LightingArgs) -> Result<()> {
     check_range(args.direction, 8, "direction")?;
     check_range(args.form, 6, "form")?;
     check_range(args.ramp, 2, "ramp")?;
+    if args.method != Method::Auto && args.color.is_none() {
+        bail!("a forced lighting method paints a colour, so RRGGBB is required");
+    }
+    let color = color_for(args)?;
+    if let Some(period) = args.period_ms
+        && args.effect == LightingEffect::Ripple
+        && period != 0
+        && period_for_effect(args.effect, period) == 0
+    {
+        bail!(
+            "ripple --period-ms must be {RIPPLE_PERIOD_MIN}..={RIPPLE_PERIOD_MAX} \
+             (got {period}). Omit it to use the period the keyboard reports; \
+             5000 is the default for other effects and is not valid for ripple"
+        );
+    }
 
     let mut lighting = Lighting {
         enabled: true,
@@ -112,7 +132,9 @@ pub async fn run(args: LightingArgs) -> Result<()> {
         ..Lighting::default()
     };
     if let Some(period) = args.period_ms {
-        lighting.effect_period_ms = period;
+        lighting.effect_period_ms = period_for_effect(args.effect, period);
+    } else if args.effect == LightingEffect::Ripple {
+        lighting.effect_period_ms = 0;
     }
     if let Some(intensity) = args.intensity {
         lighting.effect_intensity = intensity;
@@ -136,11 +158,33 @@ pub async fn run(args: LightingArgs) -> Result<()> {
             ..LightingZone::default()
         });
     }
+    Ok(lighting)
+}
 
-    let (route, name) = select_device(args.device.as_deref(), LIGHTING_FEATURES).await?;
+fn color_for(args: &LightingArgs) -> Result<Rgb> {
+    let needs_color = matches!(
+        args.effect,
+        LightingEffect::Static
+            | LightingEffect::Disabled
+            | LightingEffect::Breathe
+            | LightingEffect::Ripple
+    );
+    match args.color.as_deref() {
+        Some(color) => Ok(color.trim_start_matches('#').parse()?),
+        None if needs_color => bail!(
+            "{:?} needs a colour (RRGGBB). cycle, wave, and onboard do not",
+            args.effect
+        ),
+        None => Ok(Lighting::default().color),
+    }
+}
+
+pub async fn run(args: LightingArgs) -> Result<()> {
+    let lighting = prepare(&args)?;
     let method: LightingMethod = args.method.into();
+    let (route, name) = select_device(args.device.as_deref(), LIGHTING_FEATURES).await?;
     if method != LightingMethod::Auto {
-        let (r, g, b) = color.components();
+        let (r, g, b) = lighting.color.components();
         println!("setting {name} ({route}) to #{r:02x}{g:02x}{b:02x} via {method:?}");
         openlogi_hid::set_keyboard_color_with(&route, method, r, g, b).await?;
         println!("done — {name} should now be solid #{r:02x}{g:02x}{b:02x}");
@@ -189,11 +233,11 @@ fn check_range(value: Option<u8>, max: u8, name: &str) -> Result<()> {
 mod color_validation_tests {
     use openlogi_core::color::RgbParseError;
 
-    use super::{LightingArgs, LightingEffect, Method, run};
+    use super::{LightingArgs, LightingEffect, Method, prepare, run};
 
     fn args(color: &str) -> LightingArgs {
         LightingArgs {
-            color: color.to_string(),
+            color: Some(color.to_string()),
             device: None,
             method: Method::Auto,
             effect: LightingEffect::Static,
@@ -235,5 +279,53 @@ mod color_validation_tests {
             parse.to_string(),
             r#"invalid RGB color "zzzzzz": expected 6 hex digits ("RRGGBB", no '#')"#
         );
+    }
+
+    #[test]
+    fn cycle_wave_and_onboard_do_not_need_a_colour() {
+        for effect in [
+            LightingEffect::Cycle,
+            LightingEffect::Wave,
+            LightingEffect::Onboard,
+        ] {
+            let mut args = args("ignored");
+            args.color = None;
+            args.effect = effect;
+            let lighting = prepare(&args).expect("colour is optional");
+            assert_eq!(lighting.effect, effect);
+        }
+    }
+
+    #[test]
+    fn static_breathe_ripple_and_disabled_need_a_colour() {
+        for effect in [
+            LightingEffect::Static,
+            LightingEffect::Breathe,
+            LightingEffect::Ripple,
+            LightingEffect::Disabled,
+        ] {
+            let mut args = args("ff0000");
+            args.color = None;
+            args.effect = effect;
+            let error = prepare(&args).expect_err("colour is required");
+            assert!(error.to_string().contains("needs a colour"), "{error}");
+        }
+    }
+
+    #[test]
+    fn ripple_rejects_the_5000ms_default_and_omitting_it_asks_the_device() {
+        let mut args = args("ff0000");
+        args.effect = LightingEffect::Ripple;
+        args.period_ms = Some(5000);
+        let error = prepare(&args).expect_err("5000 ms is not a ripple period");
+        assert!(error.to_string().contains("2..=200"), "{error}");
+
+        args.period_ms = Some(50);
+        let lighting = prepare(&args).expect("50 ms is in range");
+        assert_eq!(lighting.effect_period_ms, 50);
+
+        args.period_ms = None;
+        let lighting = prepare(&args).expect("omitted period uses the device");
+        assert_eq!(lighting.effect_period_ms, 0);
     }
 }

@@ -21,7 +21,7 @@ use openlogi_core::binding::{
 use openlogi_core::bindings::{bindings_on_page, button_bindings_for, oshook_gestures_for};
 use openlogi_core::config::{
     AppSettings, Config, ConfigRevision, GKeyOwner, GamingKeyMode, LightSettings,
-    MouseProfileTarget, canonical_device_key,
+    LightingConfigMatch, MouseProfileTarget, canonical_device_key,
 };
 use openlogi_core::device::{
     BatteryInfo, Capabilities, ChangedOnLight, DeviceInventory, DeviceKind, LightCapabilities,
@@ -932,6 +932,7 @@ impl Orchestrator {
             inventory_refresh: Arc::new(RwLock::new(None)),
             reaching: None,
         };
+        crate::hardware::rgb_resume::install(shared.device_access());
         let orch = Self {
             config,
             devices: Vec::new(),
@@ -1671,6 +1672,15 @@ impl Orchestrator {
         };
         self.publish_inventory();
         let devices = build_devices(&self.config, inventories, standalone);
+        for inventory in inventories {
+            for paired in &inventory.paired {
+                if let Some(wpid) = paired.wpid
+                    && let Some(route) = DeviceRoute::for_slot(inventory, paired.slot)
+                {
+                    crate::hardware::rgb_resume::note_product(&route, wpid);
+                }
+            }
+        }
         // Retire departing routes before forgetting them. Offline routes that
         // remain in inventory still observe config changes without doing I/O.
         for old in &self.devices {
@@ -1722,14 +1732,24 @@ impl Orchestrator {
             plan_disabled_keys_recovery(&devices, &disabled_keys_recovery, confirm_reapply);
         self.disabled_keys_recovery = next_disabled_keys_recovery;
         let followup = std::mem::take(&mut self.reapply_followup);
+        let forced_budget = forced.budget();
         let (targets, next_followup) = plan_reapply(
             &self.devices,
             &devices,
             &followup,
-            forced.budget(),
+            forced_budget,
             confirm_reapply,
         );
         self.reapply_followup = next_followup;
+        // Confirming passes re-write settings that race a link coming up.
+        // Lighting, brightness, power timeouts, and the wheel mode do not:
+        // the device already holds them, and another write is HID++ traffic
+        // that resets a keyboard's idle timer. Those wait for a real presence
+        // change (first sight, reconnect, wake, or a replaced channel).
+        let presence_changed: std::collections::BTreeSet<usize> =
+            reapply_targets(&self.devices, &devices, forced_budget.is_some())
+                .into_iter()
+                .collect();
         // A keyboard switched to another platform on the device (a platform
         // key combination) is put back, as Logi Options+ does on its
         // platform-change report. So is one whose `0x4531` support shows up
@@ -1744,7 +1764,11 @@ impl Orchestrator {
             }
         }
         for &idx in &targets {
-            self.reapply_volatile_settings(&devices[idx], &devices);
+            self.reapply_volatile_settings(
+                &devices[idx],
+                &devices,
+                presence_changed.contains(&idx),
+            );
         }
         self.drive_disabled_keys_recovery(&devices, &targets, &disabled_keys_targets);
         let changed = next_current != self.current
@@ -1949,9 +1973,66 @@ impl Orchestrator {
     /// it, not `self.devices`, which still holds the previous inventory while
     /// [`Self::refresh_inventory`] runs: there `dev` and the keyboards that
     /// came online with it would still look offline.
-    fn reapply_volatile_settings(&self, dev: &AgentDevice, devices: &[AgentDevice]) {
+    /// Log whether `dev`'s lighting block matched, then apply it.
+    ///
+    /// A keyboard with no block is logged too, so a dark keyboard is visible
+    /// in the default info log. Other devices are logged only when a block
+    /// matches.
+    fn apply_configured_lighting(&self, dev: &AgentDevice, route: &DeviceRoute, route_key: &str) {
+        let key = &dev.config_key;
+        let lighting =
+            self.config
+                .match_lighting(key, route_key, dev.serial.as_deref(), dev.unit_id);
+        let reason = lighting.reason();
+        if dev.kind == DeviceKind::Keyboard
+            || matches!(lighting, LightingConfigMatch::Matched { .. })
+        {
+            if let LightingConfigMatch::Matched {
+                key: matched,
+                lighting,
+                ..
+            } = &lighting
+            {
+                info!(
+                    resolved = %key,
+                    matched,
+                    reason,
+                    effect = ?lighting.effect,
+                    enabled = lighting.enabled,
+                    "lighting config"
+                );
+            } else {
+                info!(resolved = %key, reason, "lighting config");
+            }
+        }
+        if let LightingConfigMatch::Matched { lighting, .. } = lighting
+            && !crate::hardware::rgb_resume::covers(route, lighting)
+        {
+            crate::hardware::set_lighting_in_background(self.shared.device(route), lighting);
+        }
+    }
+
+    /// `host_state_changed` is a first sighting, an offline→online reconnect,
+    /// a wake, or a channel the enumerator replaced. A confirming pass of a
+    /// device that stayed connected is `false`: it may still rewrite a sensor
+    /// setting the link raced, and it must not touch lighting or the wheel.
+    /// A wheel write that failed (the M720's `BrokenPipe` while the receiver
+    /// was mid-probe) is therefore not repeated until the mouse connects again.
+    fn reapply_volatile_settings(
+        &self,
+        dev: &AgentDevice,
+        devices: &[AgentDevice],
+        host_state_changed: bool,
+    ) {
         // A disabled device is left fully native — no writes of any kind.
         if !self.config.device_enabled(&dev.config_key) {
+            if dev.kind == DeviceKind::Keyboard {
+                info!(
+                    key = %dev.config_key,
+                    reason = "device disabled",
+                    "lighting config"
+                );
+            }
             return;
         }
         let Some(route) = dev.route.clone() else {
@@ -1959,7 +2040,10 @@ impl Orchestrator {
         };
         let key = &dev.config_key;
         let route_key = stable_id(dev).route_key();
-        let device = self.config.devices.get(key.as_str());
+        let device = self
+            .config
+            .device_entry(key.as_str())
+            .map(|(_, device)| device);
         let saved = saved_speed(&self.config, dev);
         let speed_write =
             saved.and_then(|saved| self.shared.pointer_speeds.reapply(key, &route, saved));
@@ -1968,7 +2052,9 @@ impl Orchestrator {
         // supersedes it. The volatile reapply leaves the DPI out then.
         let dpi_overridden = matches!(saved, Some(SavedSpeed::Dpi(_))) && speed_write.is_some();
         let settings = VolatileMouseSettings {
-            wheel: self.wheel_mode_change(dev),
+            wheel: host_state_changed
+                .then(|| self.wheel_mode_change(dev))
+                .flatten(),
             dpi: device
                 .and_then(|d| d.effective_dpi(&route_key))
                 .filter(|_| !dpi_overridden),
@@ -1997,9 +2083,25 @@ impl Orchestrator {
         }
         // Off is re-applied too, but it does not write black. It hands `0x8071`
         // control back (or leaves a keyboard that already has none on its
-        // onboard effect), including after a receiver replug.
-        if let Some(lighting) = device.and_then(|d| d.effective_lighting(&route_key)) {
-            crate::hardware::set_lighting_in_background(self.shared.device(&route), lighting);
+        // onboard effect), including after a receiver replug. A device that
+        // stayed connected already holds this, so a confirming pass skips it.
+        if host_state_changed {
+            self.apply_configured_lighting(dev, &route, &route_key);
+            if let Some(settings) = device {
+                if let Some(brightness) = settings.hardware_brightness {
+                    crate::hardware::set_hardware_brightness_in_background(
+                        self.shared.device(&route),
+                        brightness,
+                    );
+                }
+                if settings.idle_timeout_s.is_some() || settings.sleep_timeout_s.is_some() {
+                    crate::hardware::set_rgb_power_timeouts_in_background(
+                        self.shared.device(&route),
+                        settings.idle_timeout_s,
+                        settings.sleep_timeout_s,
+                    );
+                }
+            }
         }
         if let Some(fn_lock) = self.config.fn_lock(key) {
             self.shared.write_fn_lock_in_background(&route, fn_lock);

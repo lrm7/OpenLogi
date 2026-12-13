@@ -44,6 +44,8 @@ mod context;
 mod disable_keys;
 mod light;
 mod rgb_control;
+pub(crate) mod rgb_resume;
+mod rgb_wake;
 mod write_order;
 
 pub use context::HardwareContext;
@@ -196,9 +198,11 @@ fn authoritative_channel(
 /// the exit.
 pub(crate) async fn release_session_rgb_control(access: &DeviceAccess) {
     let settle = tokio::time::Instant::now() + RGB_SETTLE_BUDGET;
-    let jobs: Vec<_> = rgb_control::SESSION
-        .close(settle)
-        .await
+    let leases = rgb_control::SESSION.close(settle).await;
+    // The listener turns the lights back on while power modes are still
+    // claimed. The lease release below then writes the same flags.
+    rgb_wake::stop_all_for_release().await;
+    let jobs: Vec<_> = leases
         .into_iter()
         .filter_map(|(route, connection, lease)| {
             match access.op(&route).release_rgb_control(connection, lease) {
@@ -485,10 +489,14 @@ impl DeviceOp {
         self,
         lighting: &Lighting,
     ) -> Result<openlogi_hid::lighting::LightingJob, WriteError> {
+        rgb_wake::remember(&self.route, lighting.clone());
+        self.apply_current_lighting()
+    }
+
+    fn apply_current_lighting(self) -> Result<openlogi_hid::lighting::LightingJob, WriteError> {
         let turn = rgb_control::SESSION
             .begin(&self.route)
             .ok_or(WriteError::DeviceNotFound)?;
-        let request = lighting_request(lighting);
         let DeviceAccess {
             channel: capture,
             registry,
@@ -512,6 +520,10 @@ impl DeviceOp {
             if !turn.is_current() {
                 return Ok(());
             }
+            let Some(lighting) = rgb_wake::latest(&route) else {
+                return Ok(());
+            };
+            let request = lighting_request(&lighting);
             let available = || device_io.allows_io() && registry.is_current(&channel);
             match request {
                 LightingRequest::HandBack => {
@@ -1680,6 +1692,9 @@ async fn reapply_native_wheel(
         .unwrap_or(Err(WriteError::RequestTimedOut {
             operation: HidppOperation::WriteWheelMode,
         }));
+    // A transport failure such as `BrokenPipe` is not in this set. The
+    // receiver was already gone; writing again on the same connection just
+    // fails the same way. The next try is the device's next presence change.
     if matches!(
         result,
         Err(WriteError::RequestTimedOut { .. }
@@ -1745,6 +1760,32 @@ pub fn set_lighting_in_background(op: DeviceOp, lighting: &Lighting) {
     }
 }
 
+/// Write HID++ `0x8040` brightness on a background thread. This is not the
+/// host colour scale. A value outside the device's range is logged and not
+/// written.
+pub fn set_hardware_brightness_in_background(op: DeviceOp, value: u16) {
+    op.detach("hardware brightness", move |shared| async move {
+        openlogi_hid::write::set_hardware_brightness_on(&shared, value)
+            .await
+            .map(|_| ())
+    });
+}
+
+/// Write the live `0x8071` idle and sleep timeouts. `None` keeps the value
+/// the keyboard has. Flags are written back as read, and `set_nv_config` is
+/// not called.
+pub fn set_rgb_power_timeouts_in_background(
+    op: DeviceOp,
+    idle_s: Option<u16>,
+    sleep_s: Option<u16>,
+) {
+    op.detach("rgb power timeouts", move |shared| async move {
+        openlogi_hid::write::set_rgb_power_timeouts_on(&shared, idle_s, sleep_s)
+            .await
+            .map(|_| ())
+    });
+}
+
 /// What one lighting change asks the keyboard for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LightingRequest {
@@ -1800,9 +1841,16 @@ async fn record_lighting(
     cancelled: impl Fn() -> bool,
     available: impl Fn() -> bool,
 ) -> Result<(), WriteError> {
+    rgb_wake::stop_for_replace(route).await;
     let lease = write.apply_on(channel, cancelled, available).await?;
     if let Some(lease) = lease {
+        let previous = lease.previous();
+        let feature_index = lease.feature_index();
+        let current = turn.is_current();
         turn.record(route, channel.downgrade(), lease);
+        if current {
+            rgb_wake::arm(route, channel, feature_index, previous);
+        }
     }
     Ok(())
 }
@@ -1823,6 +1871,7 @@ async fn hand_back_lighting(
     cancelled: impl Fn() -> bool,
     available: impl Fn() -> bool,
 ) -> Result<(), WriteError> {
+    rgb_wake::stop_for_release(route).await;
     if let Some((binding, lease)) = rgb_control::SESSION.take_route(route) {
         let same_connection = binding.upgrade().is_some_and(|live| {
             registry.is_current(&live) && live.downgrade() == channel.downgrade()

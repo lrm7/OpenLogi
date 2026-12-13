@@ -70,6 +70,22 @@ pub(super) struct ArmedControls {
     pub(super) onboard: Option<ArmedOnboard>,
 }
 
+impl ArmedControls {
+    /// Whether this session diverted anything. An empty set is the idle
+    /// session: it stays up so a later retarget can arm, and it must not
+    /// probe the device.
+    pub(super) fn captures_input(&self) -> bool {
+        !self.gesture_cids.is_empty()
+            || !self.gesture_button_cids.is_empty()
+            || !self.dpi_cids.is_empty()
+            || !self.button_cids.is_empty()
+            || !self.wheel_button_cids.is_empty()
+            || self.thumb.is_some()
+            || self.main_wheel.is_some()
+            || self.onboard.is_some()
+    }
+}
+
 /// The thumb wheel a capture session diverted. A device exposes it either
 /// through `0x2150` or, without that feature, as Gestures2 gesture 46, so a
 /// session owns at most one of the two.
@@ -260,15 +276,7 @@ pub(super) async fn arm_controls(
         let pending = armed.into_pending(shared);
         return Err(rollback_start(error, pending, registry).await);
     }
-    if armed.gesture_cids.is_empty()
-        && armed.gesture_button_cids.is_empty()
-        && armed.dpi_cids.is_empty()
-        && armed.button_cids.is_empty()
-        && armed.wheel_button_cids.is_empty()
-        && armed.thumb.is_none()
-        && armed.main_wheel.is_none()
-        && armed.onboard.is_none()
-    {
+    if !armed.captures_input() {
         debug!(slot, "no capturable controls — idle session");
     }
     Ok(armed)

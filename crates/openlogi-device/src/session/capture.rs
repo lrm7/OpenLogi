@@ -30,13 +30,13 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use liveness::{CaptureLiveness, ChannelActivity, LivenessDecision, PingOutcome};
+use liveness::{CaptureLiveness, ChannelActivity};
 use redivert::ReportingChanges;
 
 use super::capture_restore::{
     ArmedReporting, CaptureChannelSlot, CaptureError, CaptureSessionOutcome, CaptureSessionStop,
     CaptureStop, PendingCaptureRestore, drop_listener_after, restore_after_stop,
-    stop_for_current_publication, stop_for_dead_channel, wait_for_channel_change,
+    stop_for_current_publication, wait_for_channel_change,
 };
 use super::gesture::CapturedInput;
 use crate::reprog_controls::{CidReportingChangeEcho, ReprogControlsV4};
@@ -91,23 +91,18 @@ pub(super) async fn open_device(shared: &SharedChannel) -> Result<Device, Captur
         .map_err(|_| CaptureError::DeviceUnreachable(device_index))
 }
 
-/// Whether a session probes a channel that has gone quiet.
+/// Whether a session keeps a quiet-channel watchdog.
 ///
-/// A session's channel is the sole delivery path for every control it
-/// diverts, and a channel whose input-report delivery dies (observed on macOS
-/// with concurrent opens of one node: writes accepted, replies and events
-/// silently routed elsewhere) turns every captured control to dead air with
-/// nothing to notice.
+/// A root ping resets the firmware inactivity timer. An RGB keyboard with a
+/// 60 s idle timeout never dims if anything pings it every 20 s, so a quiet
+/// channel is not probed. Inventory replacing the channel ends the session.
+/// [`WirelessDeviceStatusEvent`] still re-arms diverted controls after sleep.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Liveness {
-    /// Ping the device through the session's channel once it has been wholly
-    /// idle. Consecutive all-silent pings mean the channel, not the device, is
-    /// gone: a sleeping or unreachable device can still send an HID++ error
-    /// reply, which proves delivery and resets the count. A transport or
-    /// setup error proves neither delivery nor silence, so it stops the
-    /// session at once. Stopping lets the manager re-arm on a fresh channel.
+    /// Record inbound reports. The idle deadline does not ping: silence is
+    /// the device resting, not evidence the channel died.
     Watched,
-    /// Never probe: only inventory replacing the channel ends the session.
+    /// No watchdog and no ping. An idle session (nothing diverted) uses this.
     Unwatched,
 }
 
@@ -135,6 +130,11 @@ pub(super) trait ArmedCapture {
     const NAME: &'static str;
     /// Whether the session probes its channel once it goes quiet.
     const LIVENESS: Liveness;
+
+    /// [`Self::LIVENESS`], unless this particular arming has nothing to watch.
+    fn liveness(&self) -> Liveness {
+        Self::LIVENESS
+    }
 
     /// Log what was armed, once capture is live.
     fn log_active(&self, device_index: u8, wake_rearm: bool);
@@ -232,7 +232,7 @@ pub(super) async fn run_capture<A: ArmedCapture>(
         *slot = Some(shared.clone());
     }
 
-    let activity = match A::LIVENESS {
+    let activity = match armed.liveness() {
         Liveness::Watched => Some(Arc::new(ChannelActivity::default())),
         Liveness::Unwatched => None,
     };
@@ -274,7 +274,6 @@ pub(super) async fn run_capture<A: ArmedCapture>(
             monitor(
                 CaptureMonitor {
                     armed: &mut armed,
-                    root: &root,
                     device_index,
                     registry,
                     shared: &shared,
@@ -335,7 +334,6 @@ pub(super) async fn run_capture<A: ArmedCapture>(
 /// Borrowed state used while monitoring one armed capture session.
 struct CaptureMonitor<'a, A> {
     armed: &'a mut A,
-    root: &'a RootFeature,
     device_index: u8,
     registry: &'a ChannelRegistry,
     shared: &'a SharedChannel,
@@ -358,7 +356,7 @@ impl<'a> Watchdog<'a> {
         }
     }
 
-    /// Start a full idle interval over and clear any strike.
+    /// Fold reports that arrived while I/O was paused into the quiet deadline.
     fn restart(&mut self) {
         self.liveness
             .record_activity(Instant::now(), self.activity.seq());
@@ -421,9 +419,8 @@ async fn monitor<A: ArmedCapture>(
             if !device_io.wait_until_allowed().await {
                 return stop_for_current_publication(context.registry, context.shared);
             }
-            // Time asleep is not channel idleness. Give the transport a full
-            // quiet interval after visible resume and clear any pre-sleep
-            // strike before considering a liveness ping.
+            // Time asleep is not channel idleness. Start the quiet interval
+            // over after visible resume. The interval does not ping.
             if let Some(watchdog) = &mut watchdog {
                 watchdog.restart();
             }
@@ -501,37 +498,17 @@ async fn monitor<A: ArmedCapture>(
                 let Some(watchdog) = &mut watchdog else {
                     continue;
                 };
-                if !watchdog
+                let now = Instant::now();
+                // A ping here is `10 <index> 00 1x 00 00 5a`. It reaches the
+                // device while the firmware is counting toward idle, so the
+                // keyboard never dims. Postpone the deadline and send nothing.
+                if watchdog
                     .liveness
-                    .ping_due(Instant::now(), watchdog.activity.seq())
+                    .ping_due(now, watchdog.activity.seq())
                 {
-                    continue;
-                }
-                let outcome = ping_outcome(context.root).await;
-                if watchdog.liveness.finish_ping(
-                    Instant::now(),
-                    watchdog.activity.seq(),
-                    outcome,
-                ) == LivenessDecision::Restart {
-                    warn!(index = context.device_index, capture = A::NAME, "capture channel stopped delivering — restarting session on a fresh channel");
-                    return stop_for_dead_channel(context.registry, context.shared);
+                    watchdog.liveness.postpone(now);
                 }
             }
         }
-    }
-}
-
-/// Ping the device through the session's channel, and classify the result.
-async fn ping_outcome(root: &RootFeature) -> PingOutcome {
-    match root.ping(0x5a).await {
-        Err(v20::Hidpp20Error::Channel(
-            hidpp::channel::ChannelError::Timeout | hidpp::channel::ChannelError::NoResponse,
-        )) => PingOutcome::AllSilent,
-        // A pong, feature error, or unsupported response all prove that this
-        // channel still receives device replies.
-        Ok(_) | Err(v20::Hidpp20Error::Feature(_) | v20::Hidpp20Error::UnsupportedResponse) => {
-            PingOutcome::Delivered
-        }
-        Err(_) => PingOutcome::ChannelFailed,
     }
 }

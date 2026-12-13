@@ -341,6 +341,29 @@ pub struct RgbPowerModeConfig {
 }
 
 impl RgbPowerModeConfig {
+    /// A timeout the v4 spec accepts. `0` is not a documented value.
+    /// `0xFFFF` means the device never enters that power mode.
+    #[must_use]
+    pub const fn timeout_accepted(seconds: u16) -> bool {
+        seconds != 0
+    }
+
+    /// The same flags, with each timeout replaced when it is `Some`.
+    #[must_use]
+    pub const fn with_timeouts(self, idle_s: Option<u16>, sleep_s: Option<u16>) -> Self {
+        Self {
+            flags: self.flags,
+            no_activity_timeout_to_power_save: match idle_s {
+                Some(seconds) => seconds,
+                None => self.no_activity_timeout_to_power_save,
+            },
+            no_activity_timeout_to_off: match sleep_s {
+                Some(seconds) => seconds,
+                None => self.no_activity_timeout_to_off,
+            },
+        }
+    }
+
     pub(super) fn from_payload(payload: &[u8; 16]) -> Self {
         Self {
             flags: be16(payload, 1),
@@ -450,4 +473,31 @@ pub fn encode_cluster_effect(effect_id: u16, params: &ClusterEffectParams) -> Op
         _ => return None,
     }
     Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RgbPowerModeConfig;
+
+    /// Live `manageRgbPowerModeConfig` get from a G915 X:
+    /// `00 00 00 00 3c 01 2c 00`.
+    #[test]
+    fn g915_x_live_timeouts_are_60s_then_300s() {
+        let mut payload = [0; 16];
+        payload[..8].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x3c, 0x01, 0x2c, 0x00]);
+
+        let config = RgbPowerModeConfig::from_payload(&payload);
+
+        assert_eq!(config.flags, 0);
+        assert_eq!(config.no_activity_timeout_to_power_save, 60);
+        assert_eq!(config.no_activity_timeout_to_off, 300);
+        assert!(RgbPowerModeConfig::timeout_accepted(60));
+        assert!(RgbPowerModeConfig::timeout_accepted(300));
+        assert!(RgbPowerModeConfig::timeout_accepted(0xffff));
+        assert!(!RgbPowerModeConfig::timeout_accepted(0));
+        let next = config.with_timeouts(Some(90), None);
+        assert_eq!(next.flags, 0);
+        assert_eq!(next.no_activity_timeout_to_power_save, 90);
+        assert_eq!(next.no_activity_timeout_to_off, 300);
+    }
 }

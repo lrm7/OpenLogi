@@ -264,6 +264,8 @@ async fn a_receiver_probe_that_waited_for_its_register_phase_keeps_its_whole_io_
         cache: &cache,
         now: Instant::now(),
         subscriptions: None,
+        contact: OnlineContact::Probe,
+        spared: no_spared(),
         timeouts: &timeouts,
     };
 
@@ -327,6 +329,8 @@ async fn a_receiver_probe_defers_when_the_register_phase_is_held_past_the_wait()
         cache: &cache,
         now: Instant::now(),
         subscriptions: None,
+        contact: OnlineContact::Probe,
+        spared: no_spared(),
         timeouts: &timeouts,
     };
 
@@ -357,6 +361,8 @@ async fn a_receiver_probe_whose_io_outruns_the_budget_is_failed() {
         cache: &cache,
         now: Instant::now(),
         subscriptions: None,
+        contact: OnlineContact::Probe,
+        spared: no_spared(),
         timeouts: &timeouts,
     };
 
@@ -390,6 +396,8 @@ async fn a_bolt_receiver_with_an_unanswered_uid_keeps_its_slots() {
         cache: &cache,
         now: Instant::now(),
         subscriptions: None,
+        contact: OnlineContact::Probe,
+        spared: no_spared(),
         timeouts: &timeouts,
     };
 
@@ -442,6 +450,8 @@ async fn a_bolt_receiver_with_an_unanswered_pairing_count_stops_before_metadata(
         cache: &cache,
         now: Instant::now(),
         subscriptions: None,
+        contact: OnlineContact::Probe,
+        spared: no_spared(),
         timeouts: &timeouts,
     };
 
@@ -511,6 +521,8 @@ async fn a_bolt_slot_without_a_marketing_name_reads_both_codename_chunks() {
         cache: &cache,
         now: Instant::now(),
         subscriptions: None,
+        contact: OnlineContact::Probe,
+        spared: no_spared(),
         timeouts: &timeouts,
     };
 
@@ -548,6 +560,8 @@ async fn a_bolt_slot_is_named_by_its_marketing_name_over_the_truncated_register(
         cache: &cache,
         now: Instant::now(),
         subscriptions: None,
+        contact: OnlineContact::Probe,
+        spared: no_spared(),
         timeouts: &timeouts,
     };
 
@@ -588,6 +602,8 @@ async fn a_lost_second_codename_chunk_keeps_the_probe_inside_its_budget() {
         cache: &cache,
         now: Instant::now(),
         subscriptions: None,
+        contact: OnlineContact::Probe,
+        spared: no_spared(),
         timeouts: &timeouts,
     };
 

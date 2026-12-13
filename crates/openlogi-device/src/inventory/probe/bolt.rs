@@ -19,8 +19,8 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use super::{
-    MAX_BOLT_SLOTS, NodeProbe, PassContext, ProbeVerdict, RECEIVER_OPERATION_TIMEOUT,
-    RECEIVER_UID_TIMEOUT,
+    MAX_BOLT_SLOTS, NodeProbe, OnlineContact, PassContext, ProbeVerdict,
+    RECEIVER_OPERATION_TIMEOUT, RECEIVER_UID_TIMEOUT,
 };
 use crate::backend::NodeInfo;
 use crate::host_lock::ReceiverRegisterPhase;
@@ -58,8 +58,14 @@ pub(super) async fn probe_bolt_receiver(
         .ok()
         .and_then(Result::ok);
 
-    let connections =
-        drain_device_arrival(&bolt, pass.subscriptions, pass.timeouts.arrival_drain).await;
+    // Arrival trigger wakes every paired device, including one this pass is
+    // leaving alone, and that resets an RGB keyboard's idle timer. The pairing
+    // registers still say which slot is online.
+    let connections = if pass.contact == OnlineContact::Spare {
+        Vec::new()
+    } else {
+        drain_device_arrival(&bolt, pass.subscriptions, pass.timeouts.arrival_drain).await
+    };
     debug!(events = connections.len(), "drained device-arrival events");
     let by_slot: HashMap<u8, BoltDeviceConnection> =
         connections.into_iter().map(|c| (c.index, c)).collect();
@@ -235,6 +241,14 @@ async fn walk_bolt_slot(
     } = identity;
     let id = identity.id.clone();
     let cached = id.as_ref().and_then(|i| pass.cache.get(i));
+    // Already online on the previous snapshot. Republish it; do not ping,
+    // list features, or refresh the battery.
+    if online && let Some(prior) = pass.spared.get(&slot) {
+        let mut device = prior.clone();
+        device.online = true;
+        device.settings_revision = pass.settings_revision(slot);
+        return (device, seen(id));
+    }
 
     // Cap the feature walk per slot so one device that stops answering can't
     // burn the whole receiver's budget and time out `probe_one` — which would

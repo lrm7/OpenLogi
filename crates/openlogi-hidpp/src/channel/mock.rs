@@ -67,6 +67,10 @@ impl MockRawHidHandle {
     pub(crate) fn fail_writes(&self) {
         self.fail_writes.store(true, Ordering::SeqCst);
     }
+
+    pub(crate) fn allow_writes(&self) {
+        self.fail_writes.store(false, Ordering::SeqCst);
+    }
 }
 
 pub(crate) struct MockRawHidChannel {

@@ -59,6 +59,13 @@ fn serialized<T>(f: impl FnOnce() -> T) -> T {
 
 /// The per-platform dispatch, called with the lock held.
 fn reconcile_unlocked(enabled: bool) {
+    if openlogi_core::env::no_autostart() {
+        tracing::info!(
+            variable = openlogi_core::env::NO_AUTOSTART,
+            "autostart skipped"
+        );
+        return;
+    }
     #[cfg(target_os = "macos")]
     macos::reconcile(enabled);
     #[cfg(target_os = "linux")]

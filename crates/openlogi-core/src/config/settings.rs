@@ -842,30 +842,39 @@ pub struct Lighting {
     #[serde(default)]
     pub effect: LightingEffect,
     /// Effect period in milliseconds. `0` uses the period `getEffectInfo`
-    /// reported for that cluster.
-    #[serde(default = "default_effect_period_ms")]
+    /// reported for that cluster. `period` and `period_ms` are accepted
+    /// spellings of the same field.
+    #[serde(
+        default = "default_effect_period_ms",
+        alias = "period",
+        alias = "period_ms"
+    )]
     pub effect_period_ms: u16,
     /// Intensity percent, `0`–`100`. `0` is the firmware default (full)
-    /// before brightness scales it.
+    /// before brightness scales it. `intensity` is the same field.
     #[serde(
         default = "default_effect_intensity",
-        deserialize_with = "deserialize_intensity"
+        deserialize_with = "deserialize_intensity",
+        alias = "intensity"
     )]
     pub effect_intensity: u8,
-    /// Saturation, `0`–`255`.
-    #[serde(default = "default_effect_saturation")]
+    /// Saturation, `0`–`255`. `saturation` is the same field.
+    #[serde(default = "default_effect_saturation", alias = "saturation")]
     pub effect_saturation: u8,
-    /// Wave direction, `0`–`8` (`1` is horizontal).
+    /// Wave direction, `0`–`8` (`1` is horizontal). `direction` is the same
+    /// field.
     #[serde(
         default = "default_effect_direction",
-        deserialize_with = "deserialize_direction"
+        deserialize_with = "deserialize_direction",
+        alias = "direction"
     )]
     pub effect_direction: u8,
-    /// Breathing waveform, `0`–`6` (`0` is the firmware default).
-    #[serde(default, deserialize_with = "deserialize_form")]
+    /// Breathing waveform, `0`–`6` (`0` is the firmware default). `form` is
+    /// the same field.
+    #[serde(default, deserialize_with = "deserialize_form", alias = "form")]
     pub effect_form: u8,
-    /// Fixed-colour ramp, `0`–`2`.
-    #[serde(default, deserialize_with = "deserialize_ramp")]
+    /// Fixed-colour ramp, `0`–`2`. `ramp` is the same field.
+    #[serde(default, deserialize_with = "deserialize_ramp", alias = "ramp")]
     pub effect_ramp: u8,
     /// Per-zone overrides. Only the logo is modelled.
     #[serde(default)]

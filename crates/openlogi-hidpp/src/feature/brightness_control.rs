@@ -37,6 +37,21 @@ pub struct BrightnessInfo {
     pub capabilities: BrightnessCapabilities,
 }
 
+impl BrightnessInfo {
+    /// Whether `value` is inside the range this report names, on a step when
+    /// the device advertises more than one.
+    #[must_use]
+    pub fn accepts(&self, value: u16) -> bool {
+        if !(self.min_brightness..=self.max_brightness).contains(&value) {
+            return false;
+        }
+        self.steps <= 1
+            || value
+                .saturating_sub(self.min_brightness)
+                .is_multiple_of(self.steps)
+    }
+}
+
 /// Implements the `BrightnessControl` / `0x8040` feature.
 #[derive(Clone, Feature)]
 #[creatable(id = 0x8040, version = 1)]
@@ -110,5 +125,35 @@ mod tests {
             info.capabilities
                 .contains(BrightnessCapabilities::ILLUMINATION)
         );
+    }
+
+    /// Live `getInfo` from a G915 X: `00 64 05 03 00 …`. The unread tail is
+    /// zero here, so the minimum is 0 and the step is 5. A setter uses the
+    /// device's own report, not these zeros.
+    #[test]
+    fn parses_the_g915_x_info_prefix() {
+        let mut payload = [0; 16];
+        payload[..5].copy_from_slice(&[0x00, 0x64, 0x05, 0x03, 0x00]);
+
+        let info = BrightnessInfo::from_payload(payload);
+
+        assert_eq!(info.max_brightness, 100);
+        assert_eq!(info.min_brightness, 0);
+        assert_eq!(info.steps, 5);
+        assert!(
+            info.capabilities
+                .contains(BrightnessCapabilities::HARDWARE_BRIGHTNESS)
+        );
+        assert!(info.capabilities.contains(BrightnessCapabilities::EVENTS));
+        assert!(
+            !info
+                .capabilities
+                .contains(BrightnessCapabilities::TRANSIENT)
+        );
+        assert!(info.accepts(0));
+        assert!(info.accepts(25));
+        assert!(info.accepts(100));
+        assert!(!info.accepts(26));
+        assert!(!info.accepts(101));
     }
 }

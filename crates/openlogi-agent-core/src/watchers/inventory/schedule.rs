@@ -28,11 +28,13 @@ const RECOVERY_WAKE_MARGIN: Duration = Duration::from_secs(1);
 /// Authoritative recovery cadence when no trustworthy event arrives.
 ///
 /// Receiver notifications and OS hotplug can be disabled, unsupported, or
-/// missed across firmware/host transitions. Unified battery has an event, but
-/// legacy `0x1000` and voltage `0x1001` batteries do not. The period sits
-/// [`RECOVERY_WAKE_MARGIN`] inside the probe-cache window so a slightly late
-/// wake still reuses the feature table, keeps those readings on the same
-/// cadence, and does not return to constant full HID scans.
+/// missed across firmware/host transitions. The scan itself sends no HID++
+/// while every known device is online — a ping or an arrival trigger resets
+/// an RGB keyboard's idle timer — and probes only an offline slot or a node
+/// whose last check failed. Battery changes arrive as events; a real probe
+/// still reads a legacy `0x1000` / `0x1001` battery. The period sits
+/// [`RECOVERY_WAKE_MARGIN`] inside the probe-cache window so that probe, if
+/// it wakes a moment late, still reuses the feature table.
 pub(super) const RECOVERY_SCAN_PERIOD: Duration =
     PROBE_CACHE_FRESHNESS.saturating_sub(RECOVERY_WAKE_MARGIN);
 
@@ -66,6 +68,22 @@ pub(super) enum ReconcileTrigger {
     SettingsConfirmation,
     /// Low-frequency authority for unsupported or missed event paths.
     RecoveryScan,
+}
+
+impl ReconcileTrigger {
+    /// The reason a log line should give for this reconciliation.
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::Initial => "initial inventory",
+            Self::RepairRetry => "repair a failed probe",
+            Self::DeadChannel => "capture reported a dead channel",
+            Self::HidEvent(source) => source.reconcile_reason(),
+            Self::Hotplug => "HID node set changed",
+            Self::SystemResume => "system resume",
+            Self::SettingsConfirmation => "confirm volatile settings",
+            Self::RecoveryScan => "recovery scan",
+        }
+    }
 }
 
 /// A deadline owned by the inventory worker.

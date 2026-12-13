@@ -285,6 +285,19 @@ pub struct DeviceConfig {
     /// until the user changes it, so it stays out of `config.toml` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lighting: Option<Lighting>,
+    /// HID++ `0x8040` brightness. Not [`Lighting::brightness`](crate::config::Lighting::brightness),
+    /// which only scales the colour the host sends. `None` leaves the
+    /// keyboard's value alone. Re-applied on reconnect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_brightness: Option<u16>,
+    /// Seconds until the keyboard's own power-save (`0x8071`, live config).
+    /// `None` leaves the keyboard's value. Not written to EEPROM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_s: Option<u16>,
+    /// Seconds in power-save until the lights go off. `65535` means never.
+    /// `None` leaves the keyboard's value. Not written to EEPROM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep_timeout_s: Option<u16>,
     /// Per-device standalone-light settings. Separate from [`Self::lighting`],
     /// which is the existing HID++ keyboard RGB configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -503,6 +516,9 @@ impl Default for DeviceConfig {
             dpi_presets: Vec::new(),
             dpi: None,
             lighting: None,
+            hardware_brightness: None,
+            idle_timeout_s: None,
+            sleep_timeout_s: None,
             light: None,
             smartshift: None,
             camera_controls: None,
@@ -658,6 +674,12 @@ struct RawDeviceConfig {
     #[serde(default)]
     lighting: Option<Lighting>,
     #[serde(default)]
+    hardware_brightness: Option<u16>,
+    #[serde(default)]
+    idle_timeout_s: Option<u16>,
+    #[serde(default)]
+    sleep_timeout_s: Option<u16>,
+    #[serde(default)]
     light: Option<LightSettings>,
     #[serde(default)]
     smartshift: Option<SmartShift>,
@@ -753,6 +775,9 @@ impl From<RawDeviceConfig> for DeviceConfig {
             dpi_presets: raw.dpi_presets,
             dpi: raw.dpi,
             lighting: raw.lighting,
+            hardware_brightness: raw.hardware_brightness,
+            idle_timeout_s: raw.idle_timeout_s,
+            sleep_timeout_s: raw.sleep_timeout_s,
             light: raw.light,
             smartshift: raw.smartshift,
             camera_controls: raw.camera_controls,
@@ -837,6 +862,19 @@ mod tests {
         let device: DeviceConfig = toml::from_str("dpi = 1200")?;
         assert_eq!(device.keypad_pages, KeypadPage::FIRST);
         assert!(!toml::to_string(&device)?.contains("keypad_pages"));
+        Ok(())
+    }
+
+    #[test]
+    fn hardware_brightness_and_timeouts_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let device: DeviceConfig = toml::from_str(
+            "hardware_brightness = 25\nidle_timeout_s = 60\nsleep_timeout_s = 300\n",
+        )?;
+        assert_eq!(device.hardware_brightness, Some(25));
+        assert_eq!(device.idle_timeout_s, Some(60));
+        assert_eq!(device.sleep_timeout_s, Some(300));
+        let again: DeviceConfig = toml::from_str(&toml::to_string(&device)?)?;
+        assert_eq!(again, device);
         Ok(())
     }
 }

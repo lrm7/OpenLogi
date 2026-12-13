@@ -16,7 +16,7 @@ use std::{
 };
 
 use futures::{FutureExt, channel::oneshot, select};
-use tracing::trace;
+use tracing::{debug, trace};
 
 use super::{
     AbandonedReply, ChannelError, HidppMessage, RequestOutcome, STALE_REPLY_GRACE,
@@ -199,6 +199,20 @@ impl PendingQueue {
         };
         self.hold(registration.register(adopted));
         Ok(())
+    }
+
+    /// Drops the in-flight request `id` without reserving its header.
+    ///
+    /// For a write the kernel rejected: nothing was submitted, so no reply is
+    /// coming, and the next request with that header can go out at once.
+    fn release(&mut self, id: u64) {
+        let Some(pos) = self.keys.iter().position(
+            |held| matches!(&held.state, KeyState::InFlight(in_flight) if in_flight.id == id),
+        ) else {
+            return;
+        };
+        self.keys.remove(pos);
+        self.wake_key_waiters();
     }
 
     /// Gives up on the request with `id`, if it is still awaiting its reply:
@@ -409,6 +423,9 @@ pub(super) struct PendingRequest {
     id: u64,
     pending_messages: Arc<Mutex<PendingQueue>>,
     receiver: oneshot::Receiver<HidppMessage>,
+    /// Set when the transport rejected the write, so [`Drop`] frees the header
+    /// instead of reserving it.
+    release_header: bool,
 }
 
 impl PendingRequest {
@@ -489,7 +506,13 @@ impl PendingRequest {
             id,
             pending_messages,
             receiver,
+            release_header: false,
         }
+    }
+
+    /// The kernel rejected this write. Dropping the request frees its header.
+    pub(super) fn release_rejected_write(&mut self) {
+        self.release_header = true;
     }
 
     pub(super) async fn receive(mut self) -> Option<HidppMessage> {
@@ -499,7 +522,11 @@ impl PendingRequest {
 
 impl Drop for PendingRequest {
     fn drop(&mut self) {
-        lock(&self.pending_messages).abandon(self.id, Instant::now());
+        if self.release_header {
+            lock(&self.pending_messages).release(self.id);
+        } else {
+            lock(&self.pending_messages).abandon(self.id, Instant::now());
+        }
     }
 }
 
@@ -519,6 +546,7 @@ pub(super) fn finish_request(
     match completion {
         PendingRequestCompletion::Response(response) => {
             observation.complete(RequestOutcome::Succeeded);
+            debug!(dev, feat, bytes = %response.hex(), "hidpp response");
             trace!(dev, feat, "hidpp response");
             Ok(response)
         }

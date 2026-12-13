@@ -238,3 +238,120 @@ fn a_light_command_is_saved_only_in_settings_the_light_already_has() {
     config.save_to_path(&path).expect("save");
     assert_eq!(dim(&path), Some(LightSettings::new(false, 40, Some(4000))));
 }
+
+const KEYBOARD: &str = "serial:keyboard";
+
+fn wave() -> Lighting {
+    Lighting {
+        enabled: true,
+        effect: LightingEffect::Wave,
+        effect_period_ms: 5000,
+        effect_intensity: 100,
+        effect_saturation: 255,
+        effect_direction: 1,
+        color: "62a0ea".parse().expect("colour"),
+        brightness: 100,
+        ..Lighting::default()
+    }
+}
+
+#[test]
+fn short_lighting_field_names_load() {
+    let source = r#"
+schema_version = 13
+
+[devices."serial:keyboard".lighting]
+enabled = true
+effect = "wave"
+period = 5000
+intensity = 100
+saturation = 255
+direction = 1
+color = "62A0EA"
+brightness = 100
+"#;
+    let config: Config = toml::from_str(source).expect("short names are the same fields");
+    let LightingConfigMatch::Matched {
+        key,
+        lighting,
+        via_identity,
+        link_override,
+    } = config.match_lighting(KEYBOARD, "", Some("keyboard"), [0; 4])
+    else {
+        panic!("lighting should match");
+    };
+    assert_eq!(key, KEYBOARD);
+    assert!(!via_identity);
+    assert!(!link_override);
+    assert_eq!(lighting, &wave());
+}
+
+#[test]
+fn an_unknown_lighting_field_is_still_rejected() {
+    let source = r#"
+schema_version = 13
+
+[devices."serial:keyboard".lighting]
+effect = "wave"
+tempo = 1
+"#;
+    assert!(
+        toml::from_str::<Config>(source).is_err(),
+        "an unknown field still rejects the file"
+    );
+}
+
+#[test]
+fn lighting_matches_a_different_case_and_the_identity_key() {
+    let mut config = Config::default();
+    config.set_lighting("serial:Keyboard", wave());
+    let LightingConfigMatch::Matched {
+        key, via_identity, ..
+    } = config.match_lighting(KEYBOARD, "", Some("Keyboard"), [0; 4])
+    else {
+        panic!("case must not hide the block");
+    };
+    assert_eq!(key, "serial:Keyboard");
+    assert!(!via_identity);
+
+    let mut config = Config::default();
+    config.set_device_enabled("receiver:abc:slot:1", true);
+    config.set_lighting("unit:01020304", wave());
+    let LightingConfigMatch::Matched {
+        key, via_identity, ..
+    } = config.match_lighting("receiver:abc:slot:1", "", None, [1, 2, 3, 4])
+    else {
+        panic!("the unit key is the same device");
+    };
+    assert_eq!(key, "unit:01020304");
+    assert!(via_identity);
+}
+
+#[test]
+fn lighting_misses_say_why() {
+    let config = Config::default();
+    assert_eq!(
+        config
+            .match_lighting(KEYBOARD, "", Some("keyboard"), [0; 4])
+            .reason(),
+        "no device entry"
+    );
+
+    let mut config = Config::default();
+    config.set_device_enabled(KEYBOARD, true);
+    assert_eq!(
+        config
+            .match_lighting(KEYBOARD, "", Some("keyboard"), [0; 4])
+            .reason(),
+        "entry has no lighting block"
+    );
+
+    config.set_lighting(KEYBOARD, wave());
+    config.set_device_enabled(KEYBOARD, false);
+    assert_eq!(
+        config
+            .match_lighting(KEYBOARD, "", Some("keyboard"), [0; 4])
+            .reason(),
+        "device disabled"
+    );
+}

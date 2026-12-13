@@ -1,6 +1,7 @@
 //! Per-device settings the orchestrator derives: wheel mode, host-switch links and the DPI cycle.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use openlogi_core::hid::{HidppOperation, WriteError};
@@ -1014,7 +1015,7 @@ fn a_reconnect_forgets_the_dpi_read_before_a_shift() {
 
     orch.rebuild();
     assert_eq!(reading(&orch), Some(Dpi::new(1200)));
-    orch.reapply_volatile_settings(&mouse(), &[mouse()]);
+    orch.reapply_volatile_settings(&mouse(), &[mouse()], true);
     assert_eq!(reading(&orch), None);
 }
 
@@ -1044,7 +1045,7 @@ fn a_reconnect_resets_the_dpi_a_shift_returns_to() {
             state.set(0);
         }
 
-        orch.reapply_volatile_settings(&mouse(), &[mouse()]);
+        orch.reapply_volatile_settings(&mouse(), &[mouse()], true);
         let Ok(dpi) = orch.shared.dpi_cycle.read() else {
             panic!("DPI cycle lock should not be poisoned");
         };
@@ -1657,4 +1658,156 @@ fn page_turns_need_pages_and_a_removed_page_falls_back_to_the_first() {
     assert_eq!(orch.keypad_page("keypad"), page(2));
     orch.config.set_keypad_pages("keypad", page(1));
     assert_eq!(orch.keypad_page("keypad"), page(1));
+}
+
+fn scripted_ack(request: &[u8]) -> Vec<u8> {
+    // Protocol ping: the channel open reads the version out of this reply.
+    if request.len() >= 7 && request[2] == 0 && request[3] >> 4 == 1 {
+        return vec![0x10, request[1], 0x00, request[3], 0x04, 0x05, request[6]];
+    }
+    let mut response = vec![0u8; 7];
+    response[0] = 0x10;
+    if let Some(device) = request.get(1) {
+        response[1] = *device;
+    }
+    if let Some(feature) = request.get(2) {
+        response[2] = *feature;
+    }
+    if let Some(function) = request.get(3) {
+        response[3] = *function;
+    }
+    response
+}
+
+async fn wait_for_reports(reports: &AtomicUsize, baseline: usize) -> usize {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let count = reports.load(Ordering::SeqCst);
+            if count > baseline {
+                // The job is a short feature lookup. Give it a moment to stop
+                // so a trailing request is not charged to the next pass.
+                let mut stable = count;
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    let now = reports.load(Ordering::SeqCst);
+                    if now == stable {
+                        return now;
+                    }
+                    stable = now;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the presence pass writes")
+}
+
+/// Lighting is written when the keyboard is first configured and again only
+/// after a presence change. A confirming pass of a keyboard that stayed
+/// connected sends nothing, so an idle agent does not keep the keys awake.
+#[tokio::test]
+async fn lighting_is_written_once_until_the_keyboard_reconnects() {
+    use openlogi_core::config::{Lighting, LightingEffect};
+
+    let mut config = Config::default();
+    config.set_lighting(
+        "serial:keyboard",
+        Lighting {
+            enabled: true,
+            effect: LightingEffect::Wave,
+            ..Lighting::default()
+        },
+    );
+    let keyboard = keyboard("serial:keyboard", 1, true);
+    let route = keyboard.route.clone().expect("route");
+    let mut orch = orchestrator(config);
+    orch.devices = vec![keyboard];
+    orch.rebuild();
+    let reports = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reports);
+    openlogi_device::test_support::publish_scripted_channel(
+        &orch.shared.channel_registry,
+        "keyboard",
+        route,
+        move |request| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Some(scripted_ack(request))
+        },
+    )
+    .await;
+    let opened = reports.load(Ordering::SeqCst);
+
+    orch.reapply_volatile_settings(&orch.devices[0], &orch.devices, true);
+    let after_apply = wait_for_reports(&reports, opened).await;
+    assert!(
+        after_apply > opened,
+        "the first presence writes the lighting"
+    );
+
+    orch.reapply_volatile_settings(&orch.devices[0], &orch.devices, false);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        reports.load(Ordering::SeqCst),
+        after_apply,
+        "a keyboard that stayed connected is not written again"
+    );
+
+    orch.reapply_volatile_settings(&orch.devices[0], &orch.devices, true);
+    let after_reconnect = wait_for_reports(&reports, after_apply).await;
+    assert!(
+        after_reconnect > after_apply,
+        "a later presence change writes the lighting again"
+    );
+}
+
+/// A wheel-mode write that fails is not repeated on the confirming passes of
+/// the same connection. The next try waits for the mouse to be present again
+/// (a reconnect or a wake), which is also when a `BrokenPipe` from a receiver
+/// that dropped mid-probe may succeed.
+#[tokio::test]
+async fn a_wheel_mode_write_waits_for_the_next_connection() {
+    let mut config = Config::default();
+    config.set_invert_scroll("mouse", true);
+    let mut mouse = dev("mouse", 1, true);
+    mouse.capabilities = Some(Capabilities {
+        scroll_inversion: true,
+        ..Capabilities::default()
+    });
+    let route = mouse.route.clone().expect("route");
+    let mut orch = orchestrator(config);
+    orch.devices = vec![mouse];
+    orch.rebuild();
+    let reports = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reports);
+    let (_channel, handle) = openlogi_device::test_support::publish_scripted_channel(
+        &orch.shared.channel_registry,
+        "mouse",
+        route,
+        move |request| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Some(scripted_ack(request))
+        },
+    )
+    .await;
+    let opened = reports.load(Ordering::SeqCst);
+
+    orch.reapply_volatile_settings(&orch.devices[0], &orch.devices, true);
+    let after_apply = wait_for_reports(&reports, opened).await;
+
+    // The pipe breaks on the same connection. The confirming pass must not
+    // send another report at it.
+    handle.set_connection(openlogi_hid::replay::ChannelConnection::Disconnected);
+    orch.reapply_volatile_settings(&orch.devices[0], &orch.devices, false);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        reports.load(Ordering::SeqCst),
+        after_apply,
+        "a failed wheel write is not retried until the mouse connects again"
+    );
+
+    handle.set_connection(openlogi_hid::replay::ChannelConnection::Connected);
+    orch.reapply_volatile_settings(&orch.devices[0], &orch.devices, true);
+    let after_reconnect = wait_for_reports(&reports, after_apply).await;
+    assert!(after_reconnect > after_apply);
 }

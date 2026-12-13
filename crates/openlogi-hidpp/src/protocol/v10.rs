@@ -185,23 +185,54 @@ impl HidppChannel {
         address: u8,
         payload: [u8; 3],
     ) -> Result<(), Hidpp10Error> {
+        self.write_register_with(device, address, payload, false)
+            .await
+    }
+
+    /// [`Self::write_register`], freeing the header when the transport rejects
+    /// the write. The arrival trigger retries that rejection at once.
+    pub(crate) async fn write_register_releasing_rejected_write(
+        &self,
+        device: u8,
+        address: u8,
+        payload: [u8; 3],
+    ) -> Result<(), Hidpp10Error> {
+        self.write_register_with(device, address, payload, true)
+            .await
+    }
+
+    async fn write_register_with(
+        &self,
+        device: u8,
+        address: u8,
+        payload: [u8; 3],
+        release_rejected: bool,
+    ) -> Result<(), Hidpp10Error> {
         let mut data = [address, 0x00, 0x00, 0x00];
         data[1..].copy_from_slice(&payload);
-
-        let response = Message::from(
-            self.send(
-                Message::Short(
-                    MessageHeader {
-                        device_index: device,
-                        sub_id: MessageType::SetRegister.into(),
-                    },
-                    data,
-                )
-                .into(),
-                move |raw| is_rap_response(device, MessageType::SetRegister, address, None, raw),
+        let message = Message::Short(
+            MessageHeader {
+                device_index: device,
+                sub_id: MessageType::SetRegister.into(),
+            },
+            data,
+        )
+        .into();
+        let response = Message::from(if release_rejected {
+            self.send_releasing_rejected_write(
+                message,
+                move |raw: &HidppMessage| {
+                    is_rap_response(device, MessageType::SetRegister, address, None, raw)
+                },
+                SEND_RESPONSE_TIMEOUT,
             )
-            .await?,
-        );
+            .await?
+        } else {
+            self.send(message, move |raw: &HidppMessage| {
+                is_rap_response(device, MessageType::SetRegister, address, None, raw)
+            })
+            .await?
+        });
 
         if response.header().sub_id == MessageType::Error.into() {
             let err = ErrorType::try_from(response.extend_payload()[2])

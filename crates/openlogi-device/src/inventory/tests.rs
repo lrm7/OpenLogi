@@ -17,9 +17,9 @@ use super::events::EventFeatureIndices;
 use super::features::{ProbedFeatures, ProbedProtocol};
 use super::ledger;
 use super::probe::{
-    NodeProbe, PassContext, ProbeVerdict, assemble_bolt_probe, assemble_unifying_device,
-    parse_codename, preferred_direct_codename, probe_one, probe_unifying_slot,
-    retry_arrival_trigger, unifying_probe_budget,
+    NodeProbe, OnlineContact, PassContext, ProbeVerdict, assemble_bolt_probe,
+    assemble_unifying_device, no_spared, parse_codename, preferred_direct_codename, probe_one,
+    probe_unifying_slot, retry_arrival_trigger, unifying_probe_budget,
 };
 use super::{
     ChannelCache, Enumerator, ONESHOT_ATTEMPTS, OneShotScan, ProbeTimeouts, ScanPass,
